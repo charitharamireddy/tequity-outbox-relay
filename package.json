@@ -11,7 +11,7 @@
     "migrate": "node src/migrate.js",
     "api": "node src/api.js",
     "worker": "node src/worker.js",
-    "test": "node --test"
+    "test": "node --test --test-concurrency=1 test/*.test.js"
   },
   "dependencies": {
     "pg": "^8.13.1"

@@ -1,29 +1,41 @@
-// PLACEHOLDER for the setup step: proves the container starts after migrations,
-// reaches Postgres and stays up. Delivery loops are implemented in a later step.
+// Entry point for a worker process: runs WORKER_CONCURRENCY delivery slots.
+// Several worker processes/containers can run at once; Postgres row locks keep
+// each user owned by a single slot at a time.
 import { config } from './config.js';
 import { createPool } from './db.js';
-
-const pool = createPool({ max: config.workerConcurrency });
+import { createRelay } from './relay.js';
 
 function log(msg, extra = {}) {
-  console.log(JSON.stringify({ component: 'worker', msg, ...extra }));
+  console.log(JSON.stringify({ component: 'worker', pid: process.pid, msg, ...extra }));
 }
 
-const { rows } = await pool.query(
-  "SELECT count(*)::int AS pending FROM events WHERE delivered_at IS NULL",
-);
-log('started', {
+// One connection per slot (held during a delivery) + a few spare for the
+// "mark delivered" fallback.
+const pool = createPool({ max: config.workerConcurrency + 5 });
+
+const relay = createRelay({
+  pool,
   receiverUrl: config.receiverUrl,
   concurrency: config.workerConcurrency,
-  pending: rows[0].pending,
+  receiverTimeoutMs: config.receiverTimeoutMs,
+  retryBaseMs: config.retryBaseMs,
+  retryMaxMs: config.retryMaxMs,
+  idlePollMs: config.idlePollMs,
+  log,
 });
 
-const keepAlive = setInterval(() => {}, 60_000);
+relay.start();
+log('started', { receiverUrl: config.receiverUrl, concurrency: config.workerConcurrency });
 
-function shutdown(signal) {
-  log('shutting down', { signal });
-  clearInterval(keepAlive);
-  pool.end().finally(() => process.exit(0));
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log('shutting down, finishing in-flight deliveries', { signal });
+  await relay.stop();
+  await pool.end();
+  log('stopped', { ...relay.stats });
+  process.exit(0);
 }
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

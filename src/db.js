@@ -3,9 +3,9 @@ import { config } from './config.js';
 
 // Each process (api or worker) creates one pool sized to how many queries it
 // runs at the same time.
-export function createPool({ max }) {
+export function createPool({ max, connectionString = config.databaseUrl }) {
   const pool = new pg.Pool({
-    connectionString: config.databaseUrl,
+    connectionString,
     max,
     connectionTimeoutMillis: 5_000,
     keepAlive: true,
