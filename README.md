@@ -38,7 +38,7 @@ The service sits between Tequity's load generator and Tequity's endpoint:
 3. A background worker sends the saved event to `POST localhost:9000/events`, with exactly the same body, in `created_at` order per user.
 4. When the endpoint fails (`500`), rate-limits (`429`), is slow, or is down, the worker keeps retrying until the event is delivered.
 
-This is the **transactional outbox** pattern: the database table is the "outbox" that holds events until they are delivered, and Postgres is the only queue. Built with Node.js 22 and Postgres 17, started with `docker compose up`.
+This is the **transactional outbox** pattern: the database table is the "outbox" that holds events until they are delivered, and Postgres is the only queue. Built with Node.js 22, Express 5 and Postgres 17, started with `docker compose up`.
 
 ## Quick start
 
@@ -72,11 +72,12 @@ docker compose down -v             # stop everything and delete the database
 
 | Part | Job | Code |
 |---|---|---|
-| **api** | Validates the event, saves it, answers. Never talks to the worker or the endpoint. | [src/api.js](src/api.js), [src/intake.js](src/intake.js) |
-| **worker** | Runs 50 delivery loops ("slots") that send saved events. | [src/worker.js](src/worker.js), [src/relay.js](src/relay.js) |
+| **api** | Express app: validates the event, saves it, answers. Never talks to the worker or the endpoint. | [src/api.js](src/api.js) |
+| **worker** | Runs 50 delivery loops ("slots") that send saved events. | [src/worker.js](src/worker.js) |
+| **receiver** | Sends one event to the endpoint and reports what happened. | [src/receiver.js](src/receiver.js) |
 | **Postgres** | Stores events and coordinates the workers through row locks. | [migrations/](migrations/) |
 
-All SQL is in [src/queue.js](src/queue.js). The only code that calls the endpoint is [src/receiver.js](src/receiver.js).
+Each file reads top to bottom. The API's `INSERT` sits in [src/api.js](src/api.js) next to its route. The worker's SQL sits at the top of [src/worker.js](src/worker.js), in the order one delivery runs it (claim a user → pick its oldest event → note the send → record the result). The only code that calls the endpoint is [src/receiver.js](src/receiver.js). Settings and the database pool are in [src/config.js](src/config.js).
 
 **Why this shape:**
 
@@ -364,7 +365,11 @@ During this run, the fake endpoint misbehaves from second 30 to 60 (random `500`
 docker-compose.yml   postgres → migrate → api + worker
 Dockerfile           one Node 22 image for all three
 migrations/          numbered SQL files, each applied once by src/migrate.js
-src/                 api.js intake.js | worker.js relay.js receiver.js | queue.js db.js config.js migrate.js
+src/config.js        settings + the Postgres pool
+src/api.js           Express: POST /events (validate, INSERT, answer), GET /health, shutdown
+src/worker.js        delivery: SQL in run order, the slot loop, retries, shutdown
+src/receiver.js      one POST to the endpoint → delivered / retry / unknown
+src/migrate.js       applies numbered migrations once, then exits
 test/                node:test suites + helpers (fake endpoint, process spawning)
 tools/               fake-receiver.js, load-generator.js, check.js (manual load runs)
 ```

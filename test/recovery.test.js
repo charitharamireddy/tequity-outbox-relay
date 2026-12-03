@@ -8,9 +8,9 @@
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { createPool } from '../src/db.js';
-import { insertEvent } from '../src/queue.js';
-import { createRelay } from '../src/relay.js';
+import { createPool } from '../src/config.js';
+import { INSERT_EVENT_SQL } from '../src/api.js';
+import { startWorker } from '../src/worker.js';
 import {
   connectionsOf, freePort, setupTestDb, sleep, spawnService, startFakeReceiver, TEST_DB_URL, waitFor,
 } from './helpers.js';
@@ -38,7 +38,7 @@ function makeEvents(userCount, perUser, prefix = 'usr') {
 
 async function store(events) {
   for (const e of events) {
-    await insertEvent(pool, { eventId: e.event_id, userId: e.user_id, createdAt: e.created_at, rawBody: JSON.stringify(e) });
+    await pool.query(INSERT_EVENT_SQL, [e.event_id, e.user_id, e.created_at, JSON.stringify(e)]);
   }
 }
 
@@ -117,9 +117,8 @@ describe('worker crashes', () => {
     const frozenAt = Date.now();
 
     const logs = [];
-    const relay = createRelay({ pool, receiverUrl: receiver.url, concurrency: 1, ...FAST,
+    const relay = startWorker({ pool, receiverUrl: receiver.url, concurrency: 1, ...FAST,
       log: (msg, extra) => logs.push({ msg, ...extra }) });
-    relay.start();
     await waitFor(allDelivered, { what: 'takeover', timeoutMs: 15_000 });
     const takeoverMs = Date.now() - frozenAt;
     await relay.stop();
@@ -214,8 +213,7 @@ describe('graceful shutdown', () => {
     worker.kill('SIGTERM'); // impatient operator
     assert.equal((await worker.exited).code, 1);
 
-    const relay = createRelay({ pool, receiverUrl: receiver.url, concurrency: 1, ...FAST });
-    relay.start();
+    const relay = startWorker({ pool, receiverUrl: receiver.url, concurrency: 1, ...FAST });
     await waitFor(allDelivered, { what: 'recovery' });
     await relay.stop();
     await sleep(3000);
@@ -247,8 +245,8 @@ describe('graceful shutdown', () => {
 });
 
 describe('race: "mark delivered" fallback vs. another slot (found in the Postgres-restart run)', () => {
-  test('startSend refuses an event that was marked delivered after the slot read it', async () => {
-    const { startSend, markDeliveredById, oldestPendingEvent } = await import('../src/queue.js');
+  test('START_SEND refuses an event that was marked delivered after the slot read it', async () => {
+    const { START_SEND_SQL, MARK_DELIVERED_BY_ID_SQL, OLDEST_EVENT_SQL } = await import('../src/worker.js');
     const [event] = makeEvents(1, 1);
     await store([event]);
     // Slot A started a send and got 200, but could not commit (DB restarting).
@@ -257,26 +255,26 @@ describe('race: "mark delivered" fallback vs. another slot (found in the Postgre
     // Slot B locks the user and reads the event: still pending, as far as it knows.
     const client = await pool.connect();
     await client.query('BEGIN');
-    const seen = await oldestPendingEvent(client, event.user_id);
+    const seen = (await client.query(OLDEST_EVENT_SQL, [event.user_id, 0])).rows[0];
     assert.equal(seen.event_id, event.event_id);
 
     // Slot A's fallback now succeeds, without the user's lock.
-    await markDeliveredById(pool, event.event_id);
+    await pool.query(MARK_DELIVERED_BY_ID_SQL, [event.event_id]);
 
-    // Slot B must not send it.
-    assert.deepEqual(await startSend(pool, event.event_id), { send: false });
+    // Slot B must not send it: START_SEND returns no row.
+    assert.equal((await pool.query(START_SEND_SQL, [event.event_id])).rowCount, 0);
     await client.query('COMMIT');
     client.release();
     const { rows } = await pool.query('SELECT send_count, attempts, uncertain_sends FROM events');
     assert.deepEqual(rows[0], { send_count: 1, attempts: 1, uncertain_sends: 0 });
   });
 
-  test('startSend counts lost sends from the row as it is now, not from an earlier read', async () => {
-    const { startSend } = await import('../src/queue.js');
+  test('START_SEND counts lost sends from the row as it is now, not from an earlier read', async () => {
+    const { START_SEND_SQL } = await import('../src/worker.js');
     const [event] = makeEvents(1, 1);
     await store([event]);
     await pool.query('UPDATE events SET send_count = 2, attempts = 0 WHERE event_id = $1', [event.event_id]);
-    assert.deepEqual(await startSend(pool, event.event_id), { send: true, lostSends: 2 });
+    assert.deepEqual((await pool.query(START_SEND_SQL, [event.event_id])).rows, [{ lost_sends: 2 }]);
     const { rows } = await pool.query('SELECT send_count, attempts, uncertain_sends FROM events');
     assert.deepEqual(rows[0], { send_count: 3, attempts: 2, uncertain_sends: 2 });
   });

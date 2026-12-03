@@ -8,10 +8,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { createPool } from '../src/db.js';
-import { createIntakeServer } from '../src/intake.js';
-import { insertEvent } from '../src/queue.js';
-import { createRelay } from '../src/relay.js';
+import { createPool } from '../src/config.js';
+import http from 'node:http';
+import { createApp } from '../src/api.js';
+import { INSERT_EVENT_SQL } from '../src/api.js';
+import { startWorker } from '../src/worker.js';
 import {
   checkDelivery, freePort, setupTestDb, sleep, startFakeReceiver, TEST_DB_URL, waitFor,
 } from './helpers.js';
@@ -40,7 +41,7 @@ function makeEvents(userCount, perUser, prefix = 'usr') {
 
 async function store(events) {
   for (const e of events) {
-    await insertEvent(pool, { eventId: e.event_id, userId: e.user_id, createdAt: e.created_at, rawBody: JSON.stringify(e) });
+    await pool.query(INSERT_EVENT_SQL, [e.event_id, e.user_id, e.created_at, JSON.stringify(e)]);
   }
 }
 
@@ -56,11 +57,10 @@ const allDelivered = async () =>
 
 function startRelay(url, concurrency = 4, overrides = {}) {
   const logs = [];
-  const relay = createRelay({
+  const relay = startWorker({
     pool, receiverUrl: url, concurrency, ...FAST, ...overrides,
     log: (msg, extra) => logs.push({ msg, ...extra }),
   });
-  relay.start();
   relay.logs = logs;
   return relay;
 }
@@ -182,7 +182,7 @@ describe('outcome known -> exactly once', () => {
     const relay = startRelay(receiver.url, 4);
     await waitFor(async () => receiver.requests.length === 4, { what: 'all slots busy' });
 
-    const server = createIntakeServer(pool);
+    const server = http.createServer(createApp(pool));
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const url = `http://127.0.0.1:${server.address().port}/events`;
     const started = Date.now();
@@ -231,7 +231,6 @@ describe('outcome unknown -> at-least-once, possible duplicate recorded', () => 
     await store([event]);
     // First request: the connection drops before any answer (the receiver may
     // or may not have saved it). Second request: 200.
-    const http = await import('node:http');
     let calls = 0;
     const dropping = http.createServer((req, res) => {
       calls++;

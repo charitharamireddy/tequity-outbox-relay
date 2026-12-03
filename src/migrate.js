@@ -69,7 +69,7 @@ export async function runMigrations(connectionString = config.databaseUrl) {
 }
 
 // Run only when started as a program (node src/migrate.js), not when imported.
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   runMigrations().catch((err) => {
     log('failed', { error: err.message });
     process.exit(1);

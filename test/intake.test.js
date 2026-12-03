@@ -3,8 +3,9 @@
 import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { createPool } from '../src/db.js';
-import { createIntakeServer, MAX_BODY_BYTES } from '../src/intake.js';
+import { createPool } from '../src/config.js';
+import http from 'node:http';
+import { createApp, MAX_BODY_BYTES } from '../src/api.js';
 import { setupTestDb, TEST_DB_URL } from './helpers.js';
 
 const RUN = randomUUID().slice(0, 8); // keeps this run's rows separate
@@ -14,7 +15,7 @@ let baseUrl;
 
 before(async () => {
   await setupTestDb();
-  server = createIntakeServer(pool);
+  server = http.createServer(createApp(pool));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
@@ -187,7 +188,7 @@ describe('storage failure', () => {
       connectionString: 'postgres://outbox:outbox@127.0.0.1:1/outbox',
       connectionTimeoutMillis: 500,
     });
-    const deadServer = createIntakeServer(deadPool);
+    const deadServer = http.createServer(createApp(deadPool));
     await new Promise((resolve) => deadServer.listen(0, '127.0.0.1', resolve));
     try {
       const res = await fetch(`http://127.0.0.1:${deadServer.address().port}/events`, {

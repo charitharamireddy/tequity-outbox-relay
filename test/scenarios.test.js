@@ -7,9 +7,10 @@
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { createPool } from '../src/db.js';
-import { createIntakeServer } from '../src/intake.js';
-import { createRelay } from '../src/relay.js';
+import { createPool } from '../src/config.js';
+import http from 'node:http';
+import { createApp } from '../src/api.js';
+import { startWorker } from '../src/worker.js';
 import { checkDelivery, setupTestDb, sleep, startFakeReceiver, TEST_DB_URL, waitFor } from './helpers.js';
 
 const pool = createPool({ max: 20, connectionString: TEST_DB_URL });
@@ -18,7 +19,7 @@ let intakeUrl;
 
 before(async () => {
   await setupTestDb();
-  intake = createIntakeServer(pool);
+  intake = http.createServer(createApp(pool));
   await new Promise((resolve) => intake.listen(0, '127.0.0.1', resolve));
   intakeUrl = `http://127.0.0.1:${intake.address().port}/events`;
 });
@@ -74,11 +75,10 @@ async function sendLoad(byUser, { parallelUsers = 25, resendRate = 0.1 } = {}) {
 function startRelays(receiverUrl, { relays = 2, concurrency = 10, receiverTimeoutMs = 5_000, reorderWindowMs = 0 } = {}) {
   return Array.from({ length: relays }, () => {
     const relayPool = createPool({ max: concurrency + 10, connectionString: TEST_DB_URL });
-    const relay = createRelay({
+    const relay = startWorker({
       pool: relayPool, receiverUrl, concurrency, receiverTimeoutMs,
       retryBaseMs: 20, retryMaxMs: 200, idlePollMs: 20, reorderWindowMs,
     });
-    relay.start();
     return { relay, relayPool };
   });
 }

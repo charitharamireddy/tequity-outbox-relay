@@ -5,9 +5,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { createPool } from '../src/db.js';
-import { insertEvent } from '../src/queue.js';
-import { createRelay } from '../src/relay.js';
+import { createPool } from '../src/config.js';
+import { INSERT_EVENT_SQL } from '../src/api.js';
+import { startWorker } from '../src/worker.js';
 import { checkDelivery, setupTestDb, startFakeReceiver, TEST_DB_URL, waitFor } from './helpers.js';
 
 const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -41,9 +41,7 @@ function makeEvents(userCount, perUser, { prefix = 'usr' } = {}) {
 async function storeShuffled(events) {
   const shuffled = [...events].sort(() => Math.random() - 0.5);
   for (const e of shuffled) {
-    await insertEvent(pool, {
-      eventId: e.event_id, userId: e.user_id, createdAt: e.created_at, rawBody: JSON.stringify(e),
-    });
+    await pool.query(INSERT_EVENT_SQL, [e.event_id, e.user_id, e.created_at, JSON.stringify(e)]);
   }
 }
 
@@ -53,8 +51,7 @@ async function pendingCount() {
 }
 
 function startRelay(receiverUrl, concurrency, overrides = {}) {
-  const relay = createRelay({ pool, receiverUrl, concurrency, ...FAST_RETRIES, ...overrides });
-  relay.start();
+  const relay = startWorker({ pool, receiverUrl, concurrency, ...FAST_RETRIES, ...overrides });
   return relay;
 }
 

@@ -1,17 +1,24 @@
-// The only code that talks to the downstream endpoint.
-// Sends one event and classifies what happened. The receiver is NOT idempotent,
-// so what matters is whether it could have saved the event:
+// Sends ONE event to the endpoint (POST localhost:9000/events) and reports what
+// happened. This is the only code that talks to the endpoint.
 //
-//   outcome     reason          receiver saved it?   what the worker does
-//   ---------   -------------   ------------------   --------------------------------
-//   delivered   ok              yes (2xx)            mark delivered
-//   retry       http_status     no  (5xx, 4xx, 3xx)  retry this user after backoff
-//   retry       rate_limited    no  (429)            this user waits Retry-After, others continue
-//   retry       unreachable     no  (no connection)  retry after backoff; pause all slots briefly
-//   unknown     timeout         MAYBE                retry (at-least-once), count as uncertain
-//   unknown     connection_lost MAYBE                retry (at-least-once), count as uncertain
+// The endpoint is NOT idempotent (it saves repeats), so the question that matters
+// is: could it have saved the event?
+//
+//   endpoint answer              saved?   we return
+//   ---------------------------  -------  ------------------------------------------
+//   2xx                          yes      outcome 'delivered'
+//   429                          no       outcome 'retry', retryAfterMs from Retry-After
+//   any other status (5xx, 4xx,  no       outcome 'retry'
+//     3xx, which is not followed)
+//   could not connect            no       outcome 'retry', reason 'unreachable'
+//   no answer in time            MAYBE    outcome 'unknown', reason 'timeout'
+//   connection lost mid-request  MAYBE    outcome 'unknown', reason 'connection_lost'
+//
+// 'unknown' is retried too (at-least-once), and the worker records it as a
+// possible duplicate.
 
-// Errors raised before the request is sent: the receiver cannot have it.
+// Connection errors that happen BEFORE the request is sent: the endpoint cannot
+// have the event, so a retry is safe.
 const NOT_SENT_CODES = new Set([
   'ECONNREFUSED',
   'ENOTFOUND',
@@ -21,14 +28,11 @@ const NOT_SENT_CODES = new Set([
   'UND_ERR_CONNECT_TIMEOUT',
 ]);
 
-const DEFAULT_RETRY_AFTER_MS = 1_000;
-
-// Retry-After is a whole number of seconds (per the assignment). Anything
-// missing or unparsable falls back to 1 s.
+// Retry-After is a whole number of seconds. Missing or invalid: wait 1 second.
 export function parseRetryAfter(header) {
-  if (header === null || header === undefined || header.trim() === '') return DEFAULT_RETRY_AFTER_MS;
-  const seconds = Number(header);
-  if (!Number.isFinite(seconds) || seconds < 0) return DEFAULT_RETRY_AFTER_MS;
+  const text = (header ?? '').trim();
+  const seconds = Number(text);
+  if (text === '' || !Number.isFinite(seconds) || seconds < 0) return 1_000;
   return Math.round(seconds * 1000);
 }
 
@@ -39,10 +43,10 @@ export async function sendToReceiver(url, payload, timeoutMs) {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: payload, // the stored original text, unchanged
-      // Following a 302/303 would turn the POST into a GET: treat 3xx as "not saved".
+      // Following a 302/303 would turn the POST into a GET, so we don't follow redirects.
       redirect: 'manual',
-      // Long timeout: a slow answer is "still coming". Giving up early is the most
-      // common way a non-idempotent receiver ends up with duplicates.
+      // A slow answer is "still coming", so we wait long. Giving up early is the
+      // most common way a non-idempotent endpoint ends up with duplicates.
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
@@ -56,8 +60,8 @@ export async function sendToReceiver(url, payload, timeoutMs) {
     return { outcome: 'unknown', reason: 'connection_lost', error: `connection lost (${code})` };
   }
 
-  // Read the body so the connection can be reused. The status line has already
-  // told us the outcome, so a failure here does not change it.
+  // Read the response body so the connection can be reused. The status code has
+  // already told us the outcome, so a failure while reading changes nothing.
   await res.arrayBuffer().catch(() => {});
 
   if (res.status >= 200 && res.status < 300) {
