@@ -30,6 +30,8 @@ export async function insertEvent(pool, { eventId, userId, createdAt, rawBody })
 //   BEGIN
 //   claimNextUser      lock one user's row (other workers skip it)
 //   oldestPendingEvent separate statement -> fresh snapshot after the lock
+//   startSend          on ANOTHER connection: commits on its own, survives a crash
+//                      (the delivery transaction writes nothing before this)
 //   ... POST to the receiver (lock still held) ...
 //   recordDelivered / recordFailure
 //   COMMIT             lock released
@@ -67,7 +69,7 @@ export async function claimNextUser(client) {
 // payload::text: the pg driver would otherwise parse json into an object; we
 // need the exact original text.
 const OLDEST_PENDING_SQL = `
-  SELECT event_id, payload::text AS payload, attempts
+  SELECT event_id, payload::text AS payload, attempts, send_count
   FROM events
   WHERE user_id = $1 AND delivered_at IS NULL
   ORDER BY created_at, event_id
@@ -76,6 +78,36 @@ const OLDEST_PENDING_SQL = `
 export async function oldestPendingEvent(client, userId) {
   const { rows } = await client.query(OLDEST_PENDING_SQL, [userId]);
   return rows[0] ?? null;
+}
+
+// Records "a send is about to start", right before the POST.
+//
+// Runs on a pool connection, NOT the delivery transaction, so it commits
+// immediately and survives a crash of this worker. The delivery transaction must
+// not have written this event row yet: it would hold the row lock and this
+// statement would wait on our own transaction forever (a deadlock Postgres
+// cannot see, because half of the wait is in our code).
+//
+// It also settles lost outcomes: if send_count > attempts, an earlier send
+// started but its outcome was never recorded (the worker died mid-send), so the
+// receiver may have saved it. Those sends are counted as uncertain.
+// (All expressions in SET use the row's values from before the update.)
+//
+// Safe without extra locking: we hold the user's lock, so no other worker sends
+// this event (and so the send_count/attempts the caller read cannot change), and
+// intake never updates an existing event.
+const START_SEND_SQL = `
+  UPDATE events
+  SET uncertain_sends = uncertain_sends + GREATEST(send_count - attempts, 0),
+      last_error      = CASE WHEN send_count > attempts
+                          THEN 'previous send has no recorded outcome (worker stopped mid-send)'
+                          ELSE last_error END,
+      attempts        = GREATEST(attempts, send_count),
+      send_count      = GREATEST(attempts, send_count) + 1
+  WHERE event_id = $1`;
+
+export async function startSend(pool, eventId) {
+  await pool.query(START_SEND_SQL, [eventId]);
 }
 
 // Event delivered: mark it, clear the user's backoff, move the user to the back
@@ -97,10 +129,13 @@ export async function recordDelivered(client, userId, eventId) {
 
 // Attempt failed: count it, keep the reason, and park the whole user until
 // next_attempt_at (its later events must wait: ordering). No worker sleeps.
+// uncertain = we never learned the outcome (timeout / connection lost).
 const RECORD_FAILURE_SQL = `
   WITH failed AS (
     UPDATE events
-    SET attempts = attempts + 1, last_error = $3
+    SET attempts        = attempts + 1,
+        uncertain_sends = uncertain_sends + CASE WHEN $5 THEN 1 ELSE 0 END,
+        last_error      = $3
     WHERE event_id = $2
   )
   UPDATE user_queues
@@ -108,8 +143,8 @@ const RECORD_FAILURE_SQL = `
       next_attempt_at = clock_timestamp() + $4 * interval '1 millisecond'
   WHERE user_id = $1`;
 
-export async function recordFailure(client, userId, eventId, error, retryInMs) {
-  await client.query(RECORD_FAILURE_SQL, [userId, eventId, error, retryInMs]);
+export async function recordFailure(client, userId, eventId, { error, retryInMs, uncertain }) {
+  await client.query(RECORD_FAILURE_SQL, [userId, eventId, error, retryInMs, uncertain]);
 }
 
 // Fallback when the receiver said 200 but the delivery transaction could not

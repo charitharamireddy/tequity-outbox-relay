@@ -19,17 +19,41 @@ Where the assignment is silent, this is what the service assumes.
 
 **Delivery to the receiver**
 
-9. Any `2xx` means saved. `500`, `429`, any other status, and "could not connect" mean **not saved** and are retried.
+9. Any `2xx` means saved. `500`, `429`, "could not connect", and **any other status** (other 4xx/5xx, and 3xx, which is not followed) mean **not saved** and are retried. An accepted event is never dropped, so a receiver that keeps rejecting one event blocks that user's later events (ordering) until it is accepted.
 10. A slow answer is awaited for up to 60 s (`RECEIVER_TIMEOUT_MS`), because "slow" means "still coming".
-11. A timeout or connection reset *after* the request was sent is an **unknown** outcome. It is retried (at-least-once) and logged as a possible duplicate.
-12. `Retry-After` on a `429` is honoured for that user (a missing or invalid value means 1 s).
-13. The receiver runs on the host at `localhost:9000`. The `api` and `worker` containers use host networking (Linux) to reach it however it is bound.
-14. Ports `8080` and `127.0.0.1:55432` (Postgres) are free on the host.
-15. The number of distinct users is moderate (thousands, not millions).
+11. A timeout, or a connection lost *after* the request was sent, is an **unknown** outcome: the receiver may have saved it. It is retried, counted in `events.uncertain_sends`, and logged as a possible duplicate.
+12. `Retry-After` on a `429` is honoured: that user waits, and all delivery slots of that worker process pause for that long, since a rate limit is assumed to apply to the whole endpoint. A missing or invalid value means 1 s.
+13. "Could not connect" pauses all slots of the process for up to 1 s, then retries. Retry delays grow 0.5 s, 1 s, 2 s, 4 s, capped at 5 s, so delivery resumes within seconds of the receiver recovering.
+14. The receiver runs on the host at `localhost:9000`. The `api` and `worker` containers use host networking (Linux) to reach it however it is bound.
+15. Ports `8080` and `127.0.0.1:55432` (Postgres) are free on the host.
+16. The number of distinct users is moderate (thousands, not millions).
+
+## Delivery guarantee
+
+**At-least-once, not exactly-once.** The receiver is not idempotent, and no sender can make an unknown outcome safe: after a timeout, the receiver may or may not have saved the event, and both "resend" and "don't resend" can be wrong. This service resends, so an accepted event is never lost.
+
+| What happened on a send | Receiver saved it? | Result |
+|---|---|---|
+| `2xx` | yes | delivered once |
+| `500`, `429`, other status, could not connect | no | retried, **still exactly once** |
+| slow answer within 60 s | yes | delivered once, no retry |
+| graceful shutdown (`SIGTERM`) mid-send | — | the send finishes and is recorded, no retry |
+| timeout, or connection lost after sending | maybe | resent: **possible duplicate** |
+| worker hard-killed mid-send | maybe | resent by the next worker: **possible duplicate** |
+
+So every failure the receiver *reports* is handled exactly once. Duplicates are possible only when the outcome is unknown, and those sends are not hidden: each one increments `events.uncertain_sends` and logs `"possible_duplicate": true`.
+
+To list events that may have reached the receiver more than once:
+
+```sql
+SELECT event_id, user_id, uncertain_sends, last_error
+FROM events WHERE uncertain_sends > 0;
+```
 
 ## Known limitations
 
-- **Exactly-once cannot be fully guaranteed** with a non-idempotent receiver. If our worker is hard-killed after the receiver saved an event but before we recorded it, that event is sent again. The window is milliseconds; graceful shutdown and the long timeout close the common cases.
+- **Exactly-once cannot be guaranteed** with a non-idempotent receiver (see above). The windows are kept small: a long timeout, graceful shutdown that lets in-flight sends finish, and a `send_count` committed before each POST so a crash mid-send is detected rather than silent.
+- **An unknown outcome can also break per-user order.** If a timed-out send is saved by the receiver late, that copy can land after the user's next event: we send e1, time out, resend e1 (saved), send e2 (saved), then the late first e1 is saved. The relay itself never sends e2 before e1 is confirmed. The long timeout makes this unlikely.
 - **One user's throughput is capped** at about `1 / receiver response time`, because a user's events are sent one at a time to keep order.
 - **Delivered events are never deleted**, because deduplication depends on them. In production they would be pruned after a resend window.
 

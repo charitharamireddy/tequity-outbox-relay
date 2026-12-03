@@ -9,9 +9,9 @@ function log(msg, extra = {}) {
   console.log(JSON.stringify({ component: 'worker', pid: process.pid, msg, ...extra }));
 }
 
-// One connection per slot (held during a delivery) + a few spare for the
-// "mark delivered" fallback.
-const pool = createPool({ max: config.workerConcurrency + 5 });
+// One connection per slot (held during a delivery) + a few spare for the short
+// "send started" commits and the "mark delivered" fallback.
+const pool = createPool({ max: config.workerConcurrency + 10 });
 
 const relay = createRelay({
   pool,

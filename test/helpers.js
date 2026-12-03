@@ -30,6 +30,15 @@ export async function setupTestDb() {
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// A port that nothing is listening on (used as "receiver is down").
+export async function freePort() {
+  const server = http.createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
 export async function waitFor(check, { timeoutMs = 30_000, everyMs = 50, what = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -41,10 +50,14 @@ export async function waitFor(check, { timeoutMs = 30_000, everyMs = 50, what = 
 
 // A misbehaving-on-demand receiver, like theirs: NOT idempotent (every 200 is
 // a save, even a repeat).
-//   respond(event, attemptNo) -> status code to answer (default 200)
-//   latencyMs(event)          -> how long to wait before answering
-export async function startFakeReceiver({ respond = () => 200, latencyMs = () => 0 } = {}) {
-  const saved = []; // { event_id, user_id, created_at } in the order they were saved
+//   respond(event, attemptNo)   -> status code, or { status, headers } (default 200)
+//   latencyMs(event, attemptNo) -> how long to wait before answering
+//   port                        -> fixed port (to stop and restart "the same" receiver)
+// Like a real slow receiver, it saves when it answers 200, even if our client
+// has already given up on the request (that is how timeouts create duplicates).
+export async function startFakeReceiver({ respond = () => 200, latencyMs = () => 0, port = 0 } = {}) {
+  const saved = []; // events in the order they were saved
+  const requests = []; // { event_id, user_id, at } every request, in arrival order
   const attempts = new Map(); // event_id -> number of requests received
   const inFlightByUser = new Map();
   let inFlight = 0;
@@ -58,6 +71,7 @@ export async function startFakeReceiver({ respond = () => 200, latencyMs = () =>
       const event = JSON.parse(raw);
       const attemptNo = (attempts.get(event.event_id) ?? 0) + 1;
       attempts.set(event.event_id, attemptNo);
+      requests.push({ event_id: event.event_id, user_id: event.user_id, at: Date.now() });
 
       inFlight++;
       const userInFlight = (inFlightByUser.get(event.user_id) ?? 0) + 1;
@@ -65,20 +79,25 @@ export async function startFakeReceiver({ respond = () => 200, latencyMs = () =>
       peaks.overall = Math.max(peaks.overall, inFlight);
       peaks.perUser = Math.max(peaks.perUser, userInFlight);
 
-      await sleep(latencyMs(event));
-      const status = respond(event, attemptNo);
+      await sleep(latencyMs(event, attemptNo));
+      const answer = respond(event, attemptNo);
+      const { status, headers = {} } = typeof answer === 'number'
+        ? { status: answer, headers: answer === 429 ? { 'retry-after': '1' } : {} }
+        : answer;
       if (status === 200) saved.push({ ...event, raw });
 
       inFlight--;
       inFlightByUser.set(event.user_id, inFlightByUser.get(event.user_id) - 1);
-      res.writeHead(status, status === 429 ? { 'retry-after': '1' } : {}).end();
+      if (!res.destroyed) res.writeHead(status, headers).end();
     });
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
 
   return {
     url: `http://127.0.0.1:${server.address().port}/events`,
+    port: server.address().port,
     saved,
+    requests,
     attempts,
     peaks,
     close: () =>

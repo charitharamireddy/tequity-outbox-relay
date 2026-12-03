@@ -3,16 +3,24 @@
 // Postgres coordinates the slots of this process AND of any other worker process:
 // a user is owned by at most one slot anywhere, so each user's events go out one
 // at a time in created_at order, while different users are delivered in parallel.
+//
+// Delivery guarantee: AT-LEAST-ONCE. Every event we accepted is retried until the
+// receiver answers 2xx. Because the receiver is not idempotent, a send whose
+// outcome we never learn (timeout, connection lost, worker killed mid-send) may
+// produce a duplicate when retried. Those sends are counted in
+// events.uncertain_sends and logged; they are never silently dropped.
 import {
   claimNextUser,
   markDeliveredById,
   oldestPendingEvent,
   recordDelivered,
   recordFailure,
+  startSend,
 } from './queue.js';
 import { sendToReceiver } from './receiver.js';
 
 const ERROR_PAUSE_MS = 1_000;
+const UNREACHABLE_PAUSE_MS = 1_000;
 const STATS_EVERY_MS = 10_000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -30,7 +38,18 @@ export function createRelay({
   let stopping = false;
   let loops = [];
   let statsTimer = null;
-  const stats = { delivered: 0, failed: 0, unknown: 0 };
+  // While the receiver is rate limiting or down, every slot of this process
+  // waits instead of sending more requests that are bound to fail.
+  let pausedUntil = 0;
+  const stats = { delivered: 0, failed: 0, uncertain: 0 };
+
+  function pauseAll(ms, why) {
+    const until = Date.now() + ms;
+    if (until > pausedUntil) {
+      pausedUntil = until;
+      log('pausing all slots', { why, pause_ms: ms });
+    }
+  }
 
   // Exponential backoff with jitter: base, 2x, 4x ... capped at retryMaxMs.
   function backoffMs(attempt) {
@@ -80,6 +99,18 @@ export function createRelay({
         return true;
       }
 
+      // Committed on its own BEFORE the POST, so a crash during the POST is
+      // detectable afterwards. If this write fails we have not sent anything.
+      // It also records any earlier send whose outcome was lost.
+      await startSend(pool, event.event_id);
+      const lostSends = event.send_count - event.attempts;
+      if (lostSends > 0) {
+        stats.uncertain += lostSends;
+        log('previous send has no recorded outcome; resending (possible duplicate)', {
+          event_id: event.event_id, user_id: userId, lost_sends: lostSends, possible_duplicate: true,
+        });
+      }
+
       const result = await sendToReceiver(receiverUrl, event.payload, receiverTimeoutMs);
 
       if (result.outcome === 'delivered') {
@@ -95,20 +126,26 @@ export function createRelay({
         return true;
       }
 
-      const attempt = event.attempts + 1;
+      const attempt = Math.max(event.send_count, event.attempts) + 1; // this send's number
       const retryInMs = result.retryAfterMs ?? backoffMs(attempt);
-      await recordFailure(client, userId, event.event_id, result.error, retryInMs);
+      const uncertain = result.outcome === 'unknown';
+      await recordFailure(client, userId, event.event_id, { error: result.error, retryInMs, uncertain });
       await client.query('COMMIT');
 
-      if (result.outcome === 'unknown') {
-        stats.unknown++;
-        log('outcome unknown, will resend (possible duplicate)', {
-          event_id: event.event_id, user_id: userId, attempt, error: result.error,
+      if (result.reason === 'rate_limited') pauseAll(retryInMs, 'receiver rate limited (429)');
+      if (result.reason === 'unreachable') pauseAll(Math.min(retryInMs, UNREACHABLE_PAUSE_MS), 'receiver unreachable');
+
+      if (uncertain) {
+        stats.uncertain++;
+        log('outcome unknown; will resend (possible duplicate)', {
+          event_id: event.event_id, user_id: userId, attempt, reason: result.reason,
+          error: result.error, retry_in_ms: retryInMs, possible_duplicate: true,
         });
       } else {
         stats.failed++;
-        log('delivery failed, will retry', {
-          event_id: event.event_id, user_id: userId, attempt, error: result.error, retry_in_ms: retryInMs,
+        log('not delivered; will retry', {
+          event_id: event.event_id, user_id: userId, attempt, reason: result.reason,
+          error: result.error, retry_in_ms: retryInMs,
         });
       }
       return true;
@@ -122,6 +159,11 @@ export function createRelay({
 
   async function runLoop(slot) {
     while (!stopping) {
+      const pausedFor = pausedUntil - Date.now();
+      if (pausedFor > 0) {
+        await sleep(Math.min(pausedFor, 250)); // short steps so stop() stays responsive
+        continue;
+      }
       try {
         const didWork = await deliverOne();
         if (!didWork) await sleep(idlePollMs * (0.5 + Math.random()));
