@@ -91,23 +91,37 @@ export async function oldestPendingEvent(client, userId) {
 // It also settles lost outcomes: if send_count > attempts, an earlier send
 // started but its outcome was never recorded (the worker died mid-send), so the
 // receiver may have saved it. Those sends are counted as uncertain.
-// (All expressions in SET use the row's values from before the update.)
 //
-// Safe without extra locking: we hold the user's lock, so no other worker sends
-// this event (and so the send_count/attempts the caller read cannot change), and
-// intake never updates an existing event.
+// It decides from the row as it is NOW (FOR UPDATE reads the latest committed
+// version), not from the caller's earlier read: the "mark delivered" fallback
+// (markDeliveredById) can update the event without holding the user's lock, for
+// example right after a Postgres restart. If the event turns out to be delivered
+// already, nothing is updated and the caller must NOT send.
+//
+// Returns { send: false } if the event is already delivered, otherwise
+// { send: true, lostSends }.
 const START_SEND_SQL = `
-  UPDATE events
-  SET uncertain_sends = uncertain_sends + GREATEST(send_count - attempts, 0),
-      last_error      = CASE WHEN send_count > attempts
+  WITH current AS (
+    SELECT event_id, GREATEST(send_count - attempts, 0) AS lost
+    FROM events
+    WHERE event_id = $1 AND delivered_at IS NULL
+    FOR UPDATE
+  )
+  UPDATE events e
+  SET uncertain_sends = e.uncertain_sends + current.lost,
+      last_error      = CASE WHEN current.lost > 0
                           THEN 'previous send has no recorded outcome (worker stopped mid-send)'
-                          ELSE last_error END,
-      attempts        = GREATEST(attempts, send_count),
-      send_count      = GREATEST(attempts, send_count) + 1
-  WHERE event_id = $1`;
+                          ELSE e.last_error END,
+      attempts        = GREATEST(e.attempts, e.send_count),
+      send_count      = GREATEST(e.attempts, e.send_count) + 1
+  FROM current
+  WHERE e.event_id = current.event_id
+  RETURNING current.lost AS lost_sends`;
 
 export async function startSend(pool, eventId) {
-  await pool.query(START_SEND_SQL, [eventId]);
+  const { rows } = await pool.query(START_SEND_SQL, [eventId]);
+  if (rows.length === 0) return { send: false };
+  return { send: true, lostSends: rows[0].lost_sends };
 }
 
 // Event delivered: mark it, clear the user's backoff, move the user to the back
@@ -116,7 +130,7 @@ export async function startSend(pool, eventId) {
 const RECORD_DELIVERED_SQL = `
   WITH delivered AS (
     UPDATE events
-    SET delivered_at = clock_timestamp(), attempts = attempts + 1
+    SET delivered_at = clock_timestamp(), attempts = send_count -- every send now has an outcome
     WHERE event_id = $2
   )
   UPDATE user_queues
@@ -149,10 +163,11 @@ export async function recordFailure(client, userId, eventId, { error, retryInMs,
 
 // Fallback when the receiver said 200 but the delivery transaction could not
 // commit (e.g. the DB connection dropped). Marks the event by id on a fresh
-// connection so it is not sent again.
+// connection so it is not sent again. Runs WITHOUT the user's lock (that was
+// lost with the connection); startSend re-checks delivered_at for that reason.
 const MARK_DELIVERED_BY_ID_SQL = `
   UPDATE events
-  SET delivered_at = clock_timestamp(), attempts = attempts + 1
+  SET delivered_at = clock_timestamp(), attempts = send_count
   WHERE event_id = $1 AND delivered_at IS NULL`;
 
 export async function markDeliveredById(pool, eventId) {

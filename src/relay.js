@@ -20,6 +20,7 @@ import {
 import { sendToReceiver } from './receiver.js';
 
 const ERROR_PAUSE_MS = 1_000;
+const MARK_DELIVERED_RETRY_MS = 250;
 const UNREACHABLE_PAUSE_MS = 1_000;
 const STATS_EVERY_MS = 10_000;
 
@@ -38,10 +39,31 @@ export function createRelay({
   let stopping = false;
   let loops = [];
   let statsTimer = null;
+  // Wakes every sleeping slot at once when stop() is called.
+  const stopSignal = new AbortController();
   // While the receiver is rate limiting or down, every slot of this process
   // waits instead of sending more requests that are bound to fail.
   let pausedUntil = 0;
+  // Events the receiver saved (2xx) whose delivery we could not record yet
+  // (e.g. Postgres was restarting). Other slots of this process must not
+  // resend them while ensureMarkedDelivered keeps trying.
+  const savedNotRecorded = new Set();
   const stats = { delivered: 0, failed: 0, uncertain: 0 };
+
+  // Sleep that ends early when the relay is stopping, so shutdown never waits
+  // for an idle poll, a backoff pause or an error pause.
+  function napUnlessStopping(ms) {
+    return new Promise((resolve) => {
+      if (stopSignal.signal.aborted) return resolve();
+      const done = () => {
+        clearTimeout(timer);
+        stopSignal.signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      stopSignal.signal.addEventListener('abort', done, { once: true });
+    });
+  }
 
   function pauseAll(ms, why) {
     const until = Date.now() + ms;
@@ -58,27 +80,40 @@ export function createRelay({
   }
 
   // The receiver saved the event, but our commit failed. Keep trying to record
-  // it so it is never sent again by us; give up only if we are shutting down.
+  // it so it is never sent again; give up only if we are shutting down (then the
+  // next worker resends it and records the send as uncertain).
   async function ensureMarkedDelivered(eventId) {
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await markDeliveredById(pool, eventId);
-        return;
-      } catch (err) {
-        log('mark delivered failed, retrying', { event_id: eventId, attempt, error: err.message });
-        if (stopping && attempt >= 5) return;
-        await sleep(ERROR_PAUSE_MS);
+    savedNotRecorded.add(eventId);
+    try {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await markDeliveredById(pool, eventId);
+          return;
+        } catch (err) {
+          log('mark delivered failed, retrying', { event_id: eventId, attempt, error: err.message });
+          if (stopping && attempt >= 5) return;
+          await sleep(MARK_DELIVERED_RETRY_MS);
+        }
       }
+    } finally {
+      savedNotRecorded.delete(eventId);
     }
   }
 
   // Delivers at most one event. Returns false when there was nothing to do.
   async function deliverOne() {
     const client = await pool.connect();
+    // While we hold this connection, Postgres may end the session (stuck-worker
+    // timeout, restart, admin kill). node-postgres then emits 'error' on the
+    // client; with no listener that would crash the whole process. Note it here;
+    // the next query on this client fails and the normal error path handles it.
+    const onConnectionError = (err) => log('db connection lost during delivery', { error: err.message });
+    client.on('error', onConnectionError);
     let released = false;
     const release = (err) => {
       if (!released) {
         released = true;
+        client.off('error', onConnectionError);
         client.release(err); // with err: connection is destroyed -> Postgres rolls back
       }
     };
@@ -99,11 +134,22 @@ export function createRelay({
         return true;
       }
 
+      if (savedNotRecorded.has(event.event_id)) {
+        // The receiver already has it; we are still recording that. Don't resend.
+        await client.query('COMMIT');
+        return false;
+      }
+
       // Committed on its own BEFORE the POST, so a crash during the POST is
       // detectable afterwards. If this write fails we have not sent anything.
-      // It also records any earlier send whose outcome was lost.
-      await startSend(pool, event.event_id);
-      const lostSends = event.send_count - event.attempts;
+      // It also records any earlier send whose outcome was lost, and refuses if
+      // the event was marked delivered meanwhile (see startSend).
+      const start = await startSend(pool, event.event_id);
+      if (!start.send) {
+        await client.query('COMMIT');
+        return true;
+      }
+      const { lostSends } = start;
       if (lostSends > 0) {
         stats.uncertain += lostSends;
         log('previous send has no recorded outcome; resending (possible duplicate)', {
@@ -161,15 +207,15 @@ export function createRelay({
     while (!stopping) {
       const pausedFor = pausedUntil - Date.now();
       if (pausedFor > 0) {
-        await sleep(Math.min(pausedFor, 250)); // short steps so stop() stays responsive
+        await napUnlessStopping(pausedFor);
         continue;
       }
       try {
         const didWork = await deliverOne();
-        if (!didWork) await sleep(idlePollMs * (0.5 + Math.random()));
+        if (!didWork) await napUnlessStopping(idlePollMs * (0.5 + Math.random()));
       } catch (err) {
-        log('slot error, pausing', { slot, error: err.message });
-        await sleep(ERROR_PAUSE_MS);
+        if (!stopping) log('slot error, pausing', { slot, error: err.message });
+        await napUnlessStopping(ERROR_PAUSE_MS);
       }
     }
   }
@@ -181,9 +227,12 @@ export function createRelay({
       statsTimer = setInterval(() => log('stats', { ...stats }), STATS_EVERY_MS);
       statsTimer.unref();
     },
-    // Graceful stop: no new deliveries start; in-flight ones finish and commit.
+    // Graceful stop: no new deliveries start, sleeping slots wake up, and
+    // in-flight deliveries finish and commit (or roll back). Resolves when every
+    // slot has returned its connection to the pool.
     async stop() {
       stopping = true;
+      stopSignal.abort();
       clearInterval(statsTimer);
       await Promise.all(loops);
     },

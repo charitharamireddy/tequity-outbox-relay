@@ -50,9 +50,25 @@ SELECT event_id, user_id, uncertain_sends, last_error
 FROM events WHERE uncertain_sends > 0;
 ```
 
+## Crashes, stuck workers and shutdown
+
+There is no "in flight" status to clean up. A worker owns a user by holding a row lock inside an open transaction for the whole delivery, so ownership ends automatically:
+
+| What happens to a worker | How its user is freed | What happens to the event |
+|---|---|---|
+| Crashes / killed (`SIGKILL`, out of memory) | Connection closes → Postgres rolls back → lock released at once | Still pending. The next worker resends it and records the lost send in `uncertain_sends`. |
+| Freezes or hangs, connection still open | Postgres ends the session after `STUCK_WORKER_TIMEOUT_MS` (default 90 s, set per session as `idle_in_transaction_session_timeout`) | Same as above. The frozen worker cannot commit anything afterwards. |
+| Loses its DB connection (Postgres restart) | Postgres rolls back | The worker logs it and keeps running. A `2xx` it already received is recorded as soon as Postgres is back, and other slots do not resend that event meanwhile. |
+| Graceful stop (`SIGTERM`, `docker compose stop`) | Commits normally | In-flight sends finish and are recorded, so no duplicate. Idle slots stop at once. All DB connections are closed, then exit 0. A second signal, or `RECEIVER_TIMEOUT_MS` + 10 s passing, exits immediately (treated as a crash). |
+
+`STUCK_WORKER_TIMEOUT_MS` must be more than 1 s longer than `RECEIVER_TIMEOUT_MS`, or the worker refuses to start. Otherwise a slow but healthy delivery could lose its lock mid-send.
+
+A crashed process exits non-zero and Docker restarts it (`restart: unless-stopped`). Note: `docker compose kill` counts as a manual stop, and Docker does not restart manually stopped containers. To simulate a crash, kill the process inside the container: `docker compose exec worker sh -c 'kill -9 $(pgrep -f src/worker.js)'`.
+
 ## Known limitations
 
 - **Exactly-once cannot be guaranteed** with a non-idempotent receiver (see above). The windows are kept small: a long timeout, graceful shutdown that lets in-flight sends finish, and a `send_count` committed before each POST so a crash mid-send is detected rather than silent.
+- **A worker cut off from Postgres but not from the receiver** (a network split) keeps sending until its receiver timeout, while Postgres may already have released its lock (TCP keepalive, about 25 s). Another worker can then resend the same event: a possible duplicate, recorded like any lost send.
 - **An unknown outcome can also break per-user order.** If a timed-out send is saved by the receiver late, that copy can land after the user's next event: we send e1, time out, resend e1 (saved), send e2 (saved), then the late first e1 is saved. The relay itself never sends e2 before e1 is confirmed. The long timeout makes this unlikely.
 - **One user's throughput is capped** at about `1 / receiver response time`, because a user's events are sent one at a time to keep order.
 - **Delivered events are never deleted**, because deduplication depends on them. In production they would be pruned after a resend window.

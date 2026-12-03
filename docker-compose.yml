@@ -22,9 +22,12 @@ x-app: &app
     RECEIVER_URL: http://localhost:9000/events
     API_PORT: "8080"
     WORKER_CONCURRENCY: "50"
-    # Must stay below Postgres' idle_in_transaction_session_timeout (90s) so a worker
-    # never loses its user lock while still waiting on the receiver.
+    # Longest wait for the receiver's answer.
     RECEIVER_TIMEOUT_MS: "60000"
+    # Longest a worker can hold a user's lock without talking to Postgres (set per
+    # session as idle_in_transaction_session_timeout). A frozen or hung worker loses
+    # its lock after this. Must exceed RECEIVER_TIMEOUT_MS (checked at startup).
+    STUCK_WORKER_TIMEOUT_MS: "90000"
 
 services:
   postgres:
@@ -37,7 +40,8 @@ services:
       - postgres
       - -c
       - max_connections=200
-      # Safety net: end a session stuck inside an open transaction (frees its locks).
+      # Default for sessions that don't set their own (workers set STUCK_WORKER_TIMEOUT_MS):
+      # end a session stuck inside an open transaction, freeing its locks.
       - -c
       - idle_in_transaction_session_timeout=90s
       # Notice dead client connections in seconds instead of hours.

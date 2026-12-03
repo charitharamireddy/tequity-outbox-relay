@@ -2,8 +2,45 @@
 //  - A separate database (outbox_test) so the docker worker never touches test data.
 //  - A fake receiver that records what it "saved" and checks concurrency per user.
 import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { runMigrations } from '../src/migrate.js';
+
+const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
+
+// Starts src/worker.js or src/api.js as a real separate process against the
+// test database. Fast retry settings unless overridden.
+//   child.logs()   parsed JSON log lines so far
+//   child.exited   resolves to { code, signal, at }
+export function spawnService(script, env = {}) {
+  const child = spawn(process.execPath, [script], {
+    cwd: PROJECT_ROOT,
+    env: {
+      ...process.env,
+      DATABASE_URL: TEST_DB_URL,
+      RECEIVER_TIMEOUT_MS: '5000',
+      RETRY_BASE_MS: '20',
+      RETRY_MAX_MS: '100',
+      IDLE_POLL_MS: '20',
+      ...env,
+    },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  let output = '';
+  child.stdout.on('data', (d) => (output += d));
+  child.logs = () => output.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  child.exited = new Promise((resolve) =>
+    child.on('exit', (code, signal) => resolve({ code, signal, at: Date.now() })));
+  return child;
+}
+
+// Open Postgres connections of one of our processes (by its application_name).
+export async function connectionsOf(pool, appName) {
+  const { rows } = await pool.query(
+    'SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1', [appName]);
+  return rows[0].n;
+}
 
 const ADMIN_URL = 'postgres://outbox:outbox@127.0.0.1:55432/postgres';
 export const TEST_DB_URL =
