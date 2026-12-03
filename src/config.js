@@ -11,6 +11,16 @@ function intFromEnv(name, fallback) {
   return value;
 }
 
+function nonNegativeIntFromEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`${name} must be a whole number >= 0, got "${raw}"`);
+  }
+  return value;
+}
+
 const receiverTimeoutMs = intFromEnv('RECEIVER_TIMEOUT_MS', 60_000);
 
 // Upper bound on how long a worker can hold a user's lock without talking to
@@ -37,8 +47,12 @@ export const config = Object.freeze({
   stuckWorkerTimeoutMs,
   // Retry delay after a failed attempt: base * 2^(attempt-1), capped. Kept short so
   // events arrive within 5 minutes of the receiver recovering.
-  retryBaseMs: intFromEnv('RETRY_BASE_MS', 500),
+  retryBaseMs: intFromEnv('RETRY_BASE_MS', 200),
   retryMaxMs: intFromEnv('RETRY_MAX_MS', 5_000),
   // How long an idle slot waits before asking Postgres for work again.
   idlePollMs: intFromEnv('IDLE_POLL_MS', 200),
+  // Reordering window: an event is sent only once it has been stored this long,
+  // so an earlier event (by created_at) of the same user that reaches us a little
+  // later still goes first. 0 disables it.
+  reorderWindowMs: nonNegativeIntFromEnv('REORDER_WINDOW_MS', 2_000),
 });

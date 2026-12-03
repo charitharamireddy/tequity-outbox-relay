@@ -70,7 +70,7 @@ function spawnWorker(receiverUrl) {
     cwd: PROJECT_ROOT,
     env: {
       ...process.env, DATABASE_URL: TEST_DB_URL, RECEIVER_URL: receiverUrl, WORKER_CONCURRENCY: '2',
-      RECEIVER_TIMEOUT_MS: '5000', RETRY_BASE_MS: '20', RETRY_MAX_MS: '100', IDLE_POLL_MS: '20',
+      RECEIVER_TIMEOUT_MS: '5000', RETRY_BASE_MS: '20', RETRY_MAX_MS: '100', IDLE_POLL_MS: '20', REORDER_WINDOW_MS: '0',
     },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
@@ -123,13 +123,14 @@ describe('outcome known -> exactly once', () => {
     assert.equal((await row(event.event_id)).uncertain_sends, 0);
   });
 
-  test('429 Retry-After: 1 -> all slots pause ~1 s, then everything is saved once', async () => {
+  test('429 Retry-After: 1 -> that user waits ~1 s, other users are not held up, all saved once', async () => {
     const events = makeEvents(4, 2);
-    let first429At = null;
+    const limited = events[0]; // usr_0's first event gets the 429
+    let limitedAt = null;
     const receiver = await startFakeReceiver({
-      respond: () => {
-        if (first429At === null) {
-          first429At = Date.now();
+      respond: (e, n) => {
+        if (e.event_id === limited.event_id && n === 1) {
+          limitedAt = Date.now();
           return { status: 429, headers: { 'retry-after': '1' } };
         }
         return 200;
@@ -142,11 +143,13 @@ describe('outcome known -> exactly once', () => {
     await receiver.close();
 
     checkDelivery(receiver.saved, events, assert);
-    // Requests already in flight with the 429 arrive together with it; after
-    // that, nobody sends until Retry-After has passed.
-    const duringPause = receiver.requests.filter((r) => r.at > first429At + 100 && r.at < first429At + 900);
-    assert.equal(duringPause.length, 0, 'requests were sent while rate limited');
-    assert.ok(relay.logs.some((l) => l.msg === 'pausing all slots' && l.why.includes('429')));
+    const usr0 = receiver.requests.filter((r) => r.user_id === limited.user_id);
+    assert.equal(usr0[0].event_id, limited.event_id);
+    assert.ok(usr0[1].at - limitedAt >= 950, `usr_0 retried after ${usr0[1].at - limitedAt} ms, before Retry-After`);
+    const others = receiver.saved.filter((e) => e.user_id !== limited.user_id);
+    assert.equal(others.length, 6);
+    assert.ok(receiver.requests.filter((r) => r.user_id !== limited.user_id).every((r) => r.at < limitedAt + 950),
+      'other users were held up by usr_0\'s 429');
   });
 
   test('receiver down, then back up -> everything saved once, in order, soon after recovery', async () => {

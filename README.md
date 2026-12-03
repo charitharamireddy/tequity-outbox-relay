@@ -1,84 +1,234 @@
 # Outbox relay
 
-> **Draft** — sections are filled in as the implementation progresses.
+Takes events on `POST localhost:8080/events`, stores them in Postgres, and relays them to `POST localhost:9000/events`, in `created_at` order per user, while that endpoint fails, rate-limits, slows down or goes away. Node.js 22, Postgres 17, `docker compose up`.
 
 ## Assumptions
 
 Where the assignment is silent, this is what the service assumes.
 
-**Intake (`POST /events`)**
+**Events in (`POST /events`)**
 
-1. `event_id` identifies an event. A resend with the same `event_id` is stored once and answered `200 {"status":"duplicate"}`. If a resend has a different body, the **first** version is kept.
-2. A new event is answered `202 {"status":"accepted"}` only after it is committed to Postgres.
-3. Only `event_id` (non-empty string), `user_id` (non-empty string) and `created_at` are validated. `type` and `data` are not checked: the body is forwarded unchanged.
-4. `created_at` is ISO 8601 **with a timezone** (`Z` or `±HH:MM`). Without one, its place in the user's order would be ambiguous, so it is rejected with `400`.
-5. `created_at` precision is at most microseconds (Postgres `timestamptz`). Ties within a user are ordered by `event_id`.
-6. The body is a UTF-8 JSON object of at most 1 MB (`400` / `413` otherwise). `Content-Type` is not required.
-7. If Postgres is unavailable the API answers `503` (never a 2xx without a commit), and the sender is expected to retry.
-8. **Each user's events reach us in `created_at` order** (no event arrives after a later event of the same user was already delivered). See [Open items](#open-items).
+1. `event_id` identifies an event. A resend with the same `event_id` is stored once and answered `200 {"status":"duplicate"}`. If a resend has a different body, the first version is kept.
+2. A new event is answered `202 {"status":"accepted"}`, only after it is committed to Postgres.
+3. Only `event_id` (non-empty string), `user_id` (non-empty string) and `created_at` are validated. `type` and `data` are not checked, since the body is forwarded unchanged.
+4. `created_at` is ISO 8601 with a timezone (`Z` or `±HH:MM`), with at most microsecond precision. Without a timezone its place in the user's order is ambiguous, so it is rejected with `400`.
+5. The body is a UTF-8 JSON object of at most 1 MB (`400` / `413` otherwise). `Content-Type` is not required.
+6. If Postgres is unavailable the API answers `503` and the sender is expected to retry. There is never a 2xx without a commit.
+7. Events of one user may reach the API slightly out of `created_at` order, for example when sent in parallel. Such an event is put in order if it arrives within the reordering window (`REORDER_WINDOW_MS`, 2 s) of a later event of that user. An event arriving later than that, after a newer one was already delivered, cannot be put back in order.
 
-**Delivery to the receiver**
+**Events out (to `localhost:9000`)**
 
-9. Any `2xx` means saved. `500`, `429`, "could not connect", and **any other status** (other 4xx/5xx, and 3xx, which is not followed) mean **not saved** and are retried. An accepted event is never dropped, so a receiver that keeps rejecting one event blocks that user's later events (ordering) until it is accepted.
-10. A slow answer is awaited for up to 60 s (`RECEIVER_TIMEOUT_MS`), because "slow" means "still coming".
-11. A timeout, or a connection lost *after* the request was sent, is an **unknown** outcome: the receiver may have saved it. It is retried, counted in `events.uncertain_sends`, and logged as a possible duplicate.
-12. `Retry-After` on a `429` is honoured: that user waits, and all delivery slots of that worker process pause for that long, since a rate limit is assumed to apply to the whole endpoint. A missing or invalid value means 1 s.
-13. "Could not connect" pauses all slots of the process for up to 1 s, then retries. Retry delays grow 0.5 s, 1 s, 2 s, 4 s, capped at 5 s, so delivery resumes within seconds of the receiver recovering.
-14. The receiver runs on the host at `localhost:9000`. The `api` and `worker` containers use host networking (Linux) to reach it however it is bound.
-15. Ports `8080` and `127.0.0.1:55432` (Postgres) are free on the host.
-16. The number of distinct users is moderate (thousands, not millions).
+8. Any `2xx` means saved. `500`, `429`, "could not connect", and any other status (other 4xx/5xx; 3xx, which is not followed) mean **not saved**, and are retried. An accepted event is never dropped, so an event the endpoint keeps rejecting holds back that user's later events.
+9. A slow answer is awaited for up to 60 s (`RECEIVER_TIMEOUT_MS`), because "slow" means "still coming".
+10. A timeout, or a connection lost after the request was sent, is an **unknown** outcome: the endpoint may have saved the event. It is resent (at-least-once) and recorded (see [Delivery guarantee](#delivery-guarantee)).
+11. A `429` makes that user wait `Retry-After` seconds (a missing or invalid value means 1 s). Other users continue. If the limit is endpoint-wide, each user gets its own `429` and backs off, so traffic drops to about one request per user per `Retry-After`.
+12. "Could not connect" pauses all delivery slots of a worker process for up to 1 s.
+13. The endpoint runs on the host at `localhost:9000` (it may listen on `127.0.0.1` only). Host ports `8080` and `127.0.0.1:55432` (Postgres) are free.
+
+**Scale and state**
+
+14. "Up to 100 events/s" with "a few users sending far more": one user's events go out one at a time to keep order, so one user can be delivered at most at about `1 / endpoint response time` (about 25/s with a 20 ms endpoint). A user sending faster than the endpoint answers falls behind; other users don't.
+15. Distinct users number in the thousands, not millions (one `user_queues` row each, never deleted).
+16. All durable state is in Postgres. A worker process also keeps two short-lived hints in memory: "endpoint unreachable, pause briefly", and "this event got a 2xx, still recording it". Losing them on restart is safe.
+
+## Quick start
+
+```bash
+git clone <this repo>
+docker compose up
+```
+
+That's all: no `.env`, nothing to install besides Docker. Startup order: Postgres becomes healthy → `migrate` applies `migrations/*.sql` and exits → `api` (`:8080`) and `worker` start. The first start takes about 40 s (image pulls and `npm ci`).
+
+```bash
+curl -i -X POST localhost:8080/events -d '{"event_id":"6f1c2a9e-1d7b-4c1e-9a43-2b8f0d6e7c11","user_id":"usr_004211","created_at":"2026-11-17T10:42:07.318Z","type":"user.updated","data":{"email":"a@example.com"}}'
+curl localhost:8080/health
+docker compose logs -f worker              # JSON lines, a stats line every 10 s
+docker compose down -v                     # stop and wipe the database
+```
+
+Linux networking: `api` and `worker` use the host network, so `localhost:9000` inside the worker is the host's port 9000 however the endpoint is bound, and the API listens on the host's 8080 directly. Postgres stays on Docker's network, published only on `127.0.0.1:55432`. (On Docker Desktop for Mac, enable *Settings → Resources → Network → Enable host networking*.)
+
+## Architecture
+
+```
+ load generator ──POST :8080/events──▶ api ──INSERT (one transaction)──▶ Postgres
+                                                                       events, user_queues
+                                        worker ◀──lock a user, read its oldest event──┘
+                                          │  (50 delivery slots; more containers can be added)
+                                          └──POST :9000/events (same body)──▶ endpoint
+```
+
+- **api** ([src/api.js](src/api.js), [src/intake.js](src/intake.js)) validates, stores, answers. It never talks to the worker or the endpoint.
+- **worker** ([src/worker.js](src/worker.js), [src/relay.js](src/relay.js)) runs `WORKER_CONCURRENCY` async delivery loops ("slots"). Postgres row locks coordinate the slots, and any number of worker processes.
+- **Postgres** is the outbox and the only coordination point. No queue or broker.
+- All SQL is in [src/queue.js](src/queue.js); the only code that calls the endpoint is [src/receiver.js](src/receiver.js).
+
+## Database design
+
+Two tables ([migrations/001_init.sql](migrations/001_init.sql), [migrations/002_send_tracking.sql](migrations/002_send_tracking.sql)).
+
+**`events`**: every accepted event.
+
+| Column | Purpose |
+|---|---|
+| `event_id` text, primary key | Deduplication. Rows are never deleted, so a late resend is still recognised. |
+| `user_id` text | |
+| `created_at` timestamptz | Delivery order within a user |
+| `payload` **json** | The body exactly as received (`json` keeps the text; `jsonb` would reorder keys). Forwarded unchanged. |
+| `received_at` | When we committed it (start of the 30 s clock and of the reordering window) |
+| `delivered_at` | `NULL` = pending |
+| `send_count` | Sends started. Committed on its own just before each POST, so it survives a crash. |
+| `attempts` | Sends whose outcome is recorded |
+| `uncertain_sends` | Sends whose outcome was never learned: possible duplicates |
+| `last_error` | Last failure reason |
+
+**`user_queues`**: one row per user. The row a worker locks to own a user.
+
+| Column | Purpose |
+|---|---|
+| `user_id` primary key | |
+| `next_attempt_at` | Backoff: the user is skipped until then (after 500 / 429 / down) |
+| `last_served_at` | Round-robin fairness: the ready user served longest ago goes next |
+
+**Indexes:** both primary keys; `events (user_id, created_at, event_id) WHERE delivered_at IS NULL` (pending events only, in delivery order, so it stays the size of the backlog); `user_queues (last_served_at)`.
+
+**Deliberately absent:** a status column (pending = `delivered_at IS NULL`, and "being sent" is a row lock), and a foreign key from `events` to `user_queues` (its check would make intake wait behind a worker's lock).
+
+## API
+
+`POST /events`
+
+| Answer | When |
+|---|---|
+| `202 {"status":"accepted","event_id":…}` | New event, committed |
+| `200 {"status":"duplicate","event_id":…}` | `event_id` already stored (nothing changes) |
+| `400 {"error":…}` | Not JSON / not UTF-8 / not an object / bad `event_id`, `user_id` or `created_at` |
+| `413` | Body over 1 MB |
+| `503` | Not stored (database unavailable). Retry. |
+
+`GET /health` → `200 {"status":"ok"}` when the database answers.
+
+## Worker processing
+
+Each slot loops over one delivery at a time, inside **one transaction**:
+
+1. **Claim a user:** lock one `user_queues` row that is not backing off, whose oldest pending event has been stored for at least `REORDER_WINDOW_MS`, and that was served longest ago. `FOR NO KEY UPDATE SKIP LOCKED`: slots skip users other slots own, and intake is never blocked.
+2. **Read that user's oldest pending event** (by `created_at, event_id`), in a separate statement so it sees everything committed before the lock was taken.
+3. **Record "send started"** (`send_count + 1`) on a separate connection, committed immediately.
+4. **POST** the stored body to the endpoint. The lock is held meanwhile, so no one else sends this user's events.
+5. **Record the outcome** (delivered, or failed with a retry time for this user), **commit**. The lock is released and the user goes to the back of the line.
+
+So a user's events go out one at a time, oldest first; different users go out in parallel; a busy user occupies at most one slot. Nothing ever sleeps while holding a lock: a failing user is parked with `next_attempt_at`.
+
+**Sizing.** Slots needed ≈ events/s × endpoint response time (100/s × 0.2 s = 20), plus headroom to drain a backlog after an outage. The default of 50 handles 100/s at up to 500 ms per answer. Scale with `WORKER_CONCURRENCY`, or with more workers: `docker compose up --scale worker=3`. Each slot holds one Postgres connection while delivering (Postgres `max_connections` is 200).
+
+## Retry strategy
+
+| Endpoint answer | Saved? | What happens |
+|---|---|---|
+| `2xx` | yes | Delivered |
+| `500`, other 4xx/5xx, 3xx | no | User retried after 0.2 s, 0.4 s, 0.8 s … capped at 5 s (±20% jitter) |
+| `429` | no | User retried after `Retry-After` |
+| Could not connect | no | Backoff as above. All slots of the process pause ≤ 1 s. |
+| Slow, < 60 s | yes | Waited for |
+| Timeout, or connection lost after sending | **maybe** | Retried with backoff. Counted in `uncertain_sends`, logged `possible_duplicate`. |
+
+The cap is short so delivery resumes within seconds of the endpoint recovering, well inside the 5 minutes allowed. A retried event always blocks its user's later events.
 
 ## Delivery guarantee
 
-**At-least-once, not exactly-once.** The receiver is not idempotent, and no sender can make an unknown outcome safe: after a timeout, the receiver may or may not have saved the event, and both "resend" and "don't resend" can be wrong. This service resends, so an accepted event is never lost.
+**At-least-once, not exactly-once.** The endpoint is not idempotent, and no sender can make an unknown outcome safe: after a timeout the endpoint may or may not have saved the event, and both "resend" and "don't resend" can be wrong. This service resends, so an accepted event is never lost.
 
-| What happened on a send | Receiver saved it? | Result |
+| On a send | Endpoint saved it? | Result |
 |---|---|---|
-| `2xx` | yes | delivered once |
-| `500`, `429`, other status, could not connect | no | retried, **still exactly once** |
-| slow answer within 60 s | yes | delivered once, no retry |
-| graceful shutdown (`SIGTERM`) mid-send | — | the send finishes and is recorded, no retry |
-| timeout, or connection lost after sending | maybe | resent: **possible duplicate** |
-| worker hard-killed mid-send | maybe | resent by the next worker: **possible duplicate** |
+| `2xx` | yes | Once |
+| `500`, `429`, other status, could not connect | no | Retried: **still exactly once** |
+| Slow answer within 60 s | yes | Once, no retry |
+| Graceful stop (`SIGTERM`) mid-send | — | Send finishes and is recorded: once |
+| Timeout / connection lost after sending | maybe | Resent: **possible duplicate** |
+| Worker killed or frozen mid-send | maybe | Resent by another worker: **possible duplicate** |
 
-So every failure the receiver *reports* is handled exactly once. Duplicates are possible only when the outcome is unknown, and those sends are not hidden: each one increments `events.uncertain_sends` and logs `"possible_duplicate": true`.
-
-To list events that may have reached the receiver more than once:
+Every failure the endpoint *reports* is handled exactly once. Duplicates are possible only when the outcome is unknown, and they are never silent: each such send increments `events.uncertain_sends` and is logged with `"possible_duplicate": true`.
 
 ```sql
-SELECT event_id, user_id, uncertain_sends, last_error
-FROM events WHERE uncertain_sends > 0;
+SELECT event_id, user_id, uncertain_sends, last_error FROM events WHERE uncertain_sends > 0;
 ```
 
-## Crashes, stuck workers and shutdown
+An unknown outcome can also break per-user order: if a timed-out send is saved late by the endpoint, that copy can land after the user's next event. The relay itself never sends a newer event before the older one is confirmed. The 60 s timeout makes this rare.
 
-There is no "in flight" status to clean up. A worker owns a user by holding a row lock inside an open transaction for the whole delivery, so ownership ends automatically:
+## Crash recovery and shutdown
 
-| What happens to a worker | How its user is freed | What happens to the event |
+There is no "in flight" state to clean up. A worker owns a user by holding a row lock in an open transaction, so ownership ends by itself:
+
+| Worker… | User freed by | Event |
 |---|---|---|
-| Crashes / killed (`SIGKILL`, out of memory) | Connection closes → Postgres rolls back → lock released at once | Still pending. The next worker resends it and records the lost send in `uncertain_sends`. |
-| Freezes or hangs, connection still open | Postgres ends the session after `STUCK_WORKER_TIMEOUT_MS` (default 90 s, set per session as `idle_in_transaction_session_timeout`) | Same as above. The frozen worker cannot commit anything afterwards. |
-| Loses its DB connection (Postgres restart) | Postgres rolls back | The worker logs it and keeps running. A `2xx` it already received is recorded as soon as Postgres is back, and other slots do not resend that event meanwhile. |
-| Graceful stop (`SIGTERM`, `docker compose stop`) | Commits normally | In-flight sends finish and are recorded, so no duplicate. Idle slots stop at once. All DB connections are closed, then exit 0. A second signal, or `RECEIVER_TIMEOUT_MS` + 10 s passing, exits immediately (treated as a crash). |
+| crashes / is killed | Connection closes → Postgres rolls back at once | Still pending. The next worker resends it and records the lost send as uncertain. |
+| freezes or hangs | Postgres ends the session after `STUCK_WORKER_TIMEOUT_MS` (90 s; set per session as `idle_in_transaction_session_timeout`) | Same |
+| loses its DB connection (Postgres restart) | Rollback | The worker keeps running. A `2xx` it already got is recorded when Postgres is back, and other slots don't resend it meanwhile. |
+| is stopped gracefully (`SIGTERM`) | Normal commit | In-flight sends finish and are recorded; idle slots stop at once; all connections are closed; exit 0. A second signal, or `RECEIVER_TIMEOUT_MS + 10 s`, exits immediately (treated as a crash). |
 
-`STUCK_WORKER_TIMEOUT_MS` must be more than 1 s longer than `RECEIVER_TIMEOUT_MS`, or the worker refuses to start. Otherwise a slow but healthy delivery could lose its lock mid-send.
+`STUCK_WORKER_TIMEOUT_MS` must exceed `RECEIVER_TIMEOUT_MS` by more than 1 s, or the worker refuses to start: a slow but healthy delivery must never lose its lock. Crashed processes are restarted by Docker (`restart: unless-stopped`). `docker compose kill` counts as a manual stop and is *not* restarted; to simulate a crash, kill the process inside: `docker compose exec worker sh -c 'kill -9 $(pgrep -f src/worker.js)'`.
 
-A crashed process exits non-zero and Docker restarts it (`restart: unless-stopped`). Note: `docker compose kill` counts as a manual stop, and Docker does not restart manually stopped containers. To simulate a crash, kill the process inside the container: `docker compose exec worker sh -c 'kill -9 $(pgrep -f src/worker.js)'`.
+## Configuration
+
+All have defaults; [docker-compose.yml](docker-compose.yml) sets them explicitly.
+
+| Variable | Default | |
+|---|---|---|
+| `RECEIVER_URL` | `http://localhost:9000/events` | |
+| `WORKER_CONCURRENCY` | 50 | Delivery slots per worker process |
+| `RECEIVER_TIMEOUT_MS` | 60000 | Longest wait for an answer |
+| `STUCK_WORKER_TIMEOUT_MS` | 90000 | Longest a worker can hold a lock without talking to Postgres |
+| `REORDER_WINDOW_MS` | 2000 | Minimum time an event is stored before it is sent (0 = off) |
+| `RETRY_BASE_MS` / `RETRY_MAX_MS` | 200 / 5000 | Backoff |
+| `IDLE_POLL_MS` | 200 | Idle slot polling interval |
+
+## Testing
+
+**Automated tests** (77; Node's built-in runner, against the compose Postgres, in a separate `outbox_test` database):
+
+```bash
+docker compose up -d
+npm install
+npm test
+```
+
+| File | Covers |
+|---|---|
+| [test/intake.test.js](test/intake.test.js) | Validation, byte-exact storage, duplicates (incl. 25 concurrent copies), 503 when Postgres is down |
+| [test/receiver.test.js](test/receiver.test.js) | How every endpoint behaviour is classified: 2xx, 4xx/5xx, 302, 429 + `Retry-After`, refused, timeout, dropped connection |
+| [test/relay.test.js](test/relay.test.js) | Per-user order with many slots, head-of-line blocking, fairness, 3 real worker processes |
+| [test/retry.test.js](test/retry.test.js) | 500→retry, 429, endpoint down then back, slow answers, timeouts and kills recorded as uncertain, intake unaffected by a stuck endpoint |
+| [test/recovery.test.js](test/recovery.test.js) | Repeated `SIGKILL` under load, frozen worker (`SIGSTOP`), killed DB connections, graceful/forced shutdown, connections released |
+| [test/scenarios.test.js](test/scenarios.test.js) | Whole pipeline at several volumes (up to 2,500 events, skewed users, random 500/429/slow), duplicates after delivery, out-of-order arrivals and the reordering window |
+
+**Load run** against the real containers, with stand-ins for Tequity's load generator and endpoint ([tools/](tools/), not started by compose):
+
+```bash
+docker compose up -d
+CHAOS=30-60 OUTAGES=75-90 node tools/fake-receiver.js &   # endpoint on 127.0.0.1:9000
+RATE=100 DURATION=120 node tools/load-generator.js          # 100 events/s, 5 hot users get 50%
+node tools/check.js                                          # grades accepted.jsonl vs saved.jsonl
+```
+
+Result of this run on a clean Linux Docker engine (Docker 27.5, from `git clone` + `docker compose up`): 12,000 events accepted (every request answered 2xx, including during the outage); **0 missing, 0 out of order, 0 late**; 2xx→delivered p50 2.0 s, max 21.6 s; 1 event saved twice (in flight when the endpoint went down), recorded in `uncertain_sends`.
 
 ## Known limitations
 
-- **Exactly-once cannot be guaranteed** with a non-idempotent receiver (see above). The windows are kept small: a long timeout, graceful shutdown that lets in-flight sends finish, and a `send_count` committed before each POST so a crash mid-send is detected rather than silent.
-- **A worker cut off from Postgres but not from the receiver** (a network split) keeps sending until its receiver timeout, while Postgres may already have released its lock (TCP keepalive, about 25 s). Another worker can then resend the same event: a possible duplicate, recorded like any lost send.
-- **An unknown outcome can also break per-user order.** If a timed-out send is saved by the receiver late, that copy can land after the user's next event: we send e1, time out, resend e1 (saved), send e2 (saved), then the late first e1 is saved. The relay itself never sends e2 before e1 is confirmed. The long timeout makes this unlikely.
-- **One user's throughput is capped** at about `1 / receiver response time`, because a user's events are sent one at a time to keep order.
-- **Delivered events are never deleted**, because deduplication depends on them. In production they would be pruned after a resend window.
+- **Exactly-once is not guaranteed** (see [Delivery guarantee](#delivery-guarantee)). Duplicates require an unknown outcome and are always recorded.
+- **Per-user throughput is capped** at about `1 / endpoint response time` (assumption 14).
+- **Late arrivals beyond the reordering window** cannot be reordered (assumption 7). The window adds about 2 s to every delivery.
+- **A worker cut off from Postgres but not from the endpoint** (network split) keeps sending until its receiver timeout while Postgres may already have released its lock (TCP keepalive, about 25 s). Another worker can then resend: a possible duplicate, recorded like any lost send.
+- **Delivered events are kept forever**, because deduplication needs them. In production they would be pruned after a resend window.
 
-## Open items
+## Project layout
 
-### Events that arrive late (per-user ordering)
-
-- **What:** if an earlier event of a user (by `created_at`) reaches the API *after* a later event of that user was already delivered, the receiver gets them out of order. The relay orders by `created_at` among the events it has, but cannot recall one already sent.
-- **Evidence:** in an end-to-end run, user A's events were posted as A3, A1, A2. The worker delivered A3 within milliseconds, before A1 arrived, so the receiver got A3 → A1 → A2. The database order was correct.
-- **When it matters:** if the load generator sends one user's events in parallel or slightly out of order, or resends an earlier event after a delay.
-- **Possible fix:** a short reordering window. Deliver a user's oldest pending event only once it has been received at least N seconds ago (for example 2 s), so earlier events arriving within that window go first. Cost: about N seconds of added latency (the limit is 30 s). It cannot fix events later than the window.
-- **Status:** not implemented. Currently covered by assumption 8. Act on it if testing or the reviewer's load shows out-of-order arrivals.
+```
+docker-compose.yml   postgres → migrate → api + worker
+Dockerfile           one Node 22 image for all three
+migrations/          numbered SQL, applied once each by src/migrate.js
+src/                 api.js intake.js | worker.js relay.js receiver.js | queue.js db.js config.js migrate.js
+test/                node:test suites + helpers (fake endpoint, process spawning)
+tools/               fake-receiver.js, load-generator.js, check.js (manual load runs)
+```

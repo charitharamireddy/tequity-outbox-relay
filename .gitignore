@@ -2,5 +2,8 @@ node_modules/
 .DS_Store
 *.log
 
+# Output of tools/load-generator.js and tools/fake-receiver.js
+*.jsonl
+
 # The assignment PDF stays local; it is not part of the repository.
 documents/

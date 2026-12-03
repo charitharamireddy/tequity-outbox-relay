@@ -23,6 +23,7 @@ export function spawnService(script, env = {}) {
       RETRY_BASE_MS: '20',
       RETRY_MAX_MS: '100',
       IDLE_POLL_MS: '20',
+      REORDER_WINDOW_MS: '0',
       ...env,
     },
     stdio: ['ignore', 'pipe', 'inherit'],

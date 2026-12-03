@@ -34,6 +34,7 @@ export function createRelay({
   retryBaseMs,
   retryMaxMs,
   idlePollMs,
+  reorderWindowMs = 0,
   log = () => {},
 }) {
   let stopping = false;
@@ -41,8 +42,9 @@ export function createRelay({
   let statsTimer = null;
   // Wakes every sleeping slot at once when stop() is called.
   const stopSignal = new AbortController();
-  // While the receiver is rate limiting or down, every slot of this process
-  // waits instead of sending more requests that are bound to fail.
+  // While the receiver is down (no connection), every slot of this process waits
+  // briefly instead of sending more requests that are bound to fail.
+  // (A 429 only parks the user that got it, see below.)
   let pausedUntil = 0;
   // Events the receiver saved (2xx) whose delivery we could not record yet
   // (e.g. Postgres was restarting). Other slots of this process must not
@@ -121,17 +123,23 @@ export function createRelay({
     try {
       await client.query('BEGIN');
 
-      const userId = await claimNextUser(client);
+      const userId = await claimNextUser(client, reorderWindowMs);
       if (!userId) {
         await client.query('COMMIT');
         return false;
       }
 
-      const event = await oldestPendingEvent(client, userId);
+      const event = await oldestPendingEvent(client, userId, reorderWindowMs);
       if (!event) {
         // Delivered by someone else between the two statements; nothing to send.
         await client.query('COMMIT');
         return true;
+      }
+      if (!event.ready) {
+        // An earlier event of this user just arrived: let it age through the
+        // reordering window before sending anything for this user.
+        await client.query('COMMIT');
+        return false;
       }
 
       if (savedNotRecorded.has(event.event_id)) {
@@ -178,7 +186,10 @@ export function createRelay({
       await recordFailure(client, userId, event.event_id, { error: result.error, retryInMs, uncertain });
       await client.query('COMMIT');
 
-      if (result.reason === 'rate_limited') pauseAll(retryInMs, 'receiver rate limited (429)');
+      // 429: recordFailure has parked this user for Retry-After. Other users carry
+      // on; if the limit is endpoint-wide they each get a 429 and back off too, so
+      // traffic drops to ~1 request per user per Retry-After. Pausing every slot on
+      // each 429 was tried and stalled delivery when 429s are frequent but random.
       if (result.reason === 'unreachable') pauseAll(Math.min(retryInMs, UNREACHABLE_PAUSE_MS), 'receiver unreachable');
 
       if (uncertain) {

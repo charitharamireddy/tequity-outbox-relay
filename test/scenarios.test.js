@@ -71,12 +71,12 @@ async function sendLoad(byUser, { parallelUsers = 25, resendRate = 0.1 } = {}) {
   return statuses;
 }
 
-function startRelays(receiverUrl, { relays = 2, concurrency = 10, receiverTimeoutMs = 5_000 } = {}) {
+function startRelays(receiverUrl, { relays = 2, concurrency = 10, receiverTimeoutMs = 5_000, reorderWindowMs = 0 } = {}) {
   return Array.from({ length: relays }, () => {
     const relayPool = createPool({ max: concurrency + 10, connectionString: TEST_DB_URL });
     const relay = createRelay({
       pool: relayPool, receiverUrl, concurrency, receiverTimeoutMs,
-      retryBaseMs: 20, retryMaxMs: 200, idlePollMs: 20,
+      retryBaseMs: 20, retryMaxMs: 200, idlePollMs: 20, reorderWindowMs,
     });
     relay.start();
     return { relay, relayPool };
@@ -190,6 +190,79 @@ describe('duplicates through the whole pipeline', () => {
     await receiver.close();
     assert.equal(receiver.requests.length, 1);
     checkDelivery(receiver.saved, [event], assert);
+  });
+});
+
+describe('events that reach the API out of created_at order (reordering window)', () => {
+  test('A3, then A1 300 ms later, then A2 600 ms later -> delivered A1, A2, A3', async () => {
+    const [[, [a1, a2, a3]]] = makeLoad([{ count: 1, perUser: 3, prefix: 'late' }]);
+    const receiver = await startFakeReceiver();
+    const relays = startRelays(receiver.url, { relays: 1, concurrency: 4, reorderWindowMs: 1500 });
+
+    const t0 = Date.now();
+    assert.equal(await post(a3), 202);
+    await sleep(300);
+    assert.equal(await post(a1), 202);
+    await sleep(300);
+    assert.equal(await post(a2), 202);
+    await waitFor(async () => receiver.saved.length === 3, { what: 'delivery' });
+    await stopRelays(relays);
+    await receiver.close();
+
+    assert.deepEqual(receiver.saved.map((e) => e.event_id), [a1.event_id, a2.event_id, a3.event_id]);
+    assert.ok(receiver.requests[0].at - t0 >= 1500, 'nothing is sent before the window has passed');
+  });
+
+  // Shuffled order, up to 50 requests in flight (macOS refuses bursts of more
+  // than 128 brand-new connections: kern.ipc.somaxconn; Linux allows 4096).
+  async function postShuffled(events) {
+    const queue = [...events].sort(() => Math.random() - 0.5);
+    const statuses = [];
+    await Promise.all(Array.from({ length: 50 }, async () => {
+      for (let e = queue.shift(); e; e = queue.shift()) statuses.push(await post(e));
+    }));
+    return statuses;
+  }
+
+  async function burst(reorderWindowMs) {
+    const expected = [...makeLoad([{ count: 5, perUser: 40, prefix: 'burst' }]).values()].flat();
+    const receiver = await startFakeReceiver({ latencyMs: () => Math.random() * 5 });
+    const relays = startRelays(receiver.url, { reorderWindowMs });
+    try {
+      const statuses = await postShuffled(expected);
+      assert.ok(statuses.every((s) => s === 202));
+      await waitFor(async () => (await pendingCount()) === 0, { what: 'all delivered' });
+    } finally {
+      await stopRelays(relays);
+      await receiver.close();
+    }
+    return { expected, saved: receiver.saved };
+  }
+
+  test('5 busy users x 40 events, sent concurrently in shuffled order -> delivered in order', async () => {
+    const { expected, saved } = await burst(1000);
+    checkDelivery(saved, expected, assert);
+  });
+
+  test('same burst WITHOUT the window -> order breaks (why the window exists)', async () => {
+    const { expected, saved } = await burst(0);
+    assert.throws(() => checkDelivery(saved, expected, assert), /out of created_at order/);
+  });
+
+  test('limit: an event arriving later than the window, after a newer one was sent, is out of order', async () => {
+    const [[, [a1, a2]]] = makeLoad([{ count: 1, perUser: 2, prefix: 'tooLate' }]);
+    const receiver = await startFakeReceiver();
+    const relays = startRelays(receiver.url, { relays: 1, concurrency: 2, reorderWindowMs: 300 });
+    try {
+      assert.equal(await post(a2), 202);
+      await waitFor(async () => receiver.saved.length === 1, { what: 'a2 delivered' });
+      assert.equal(await post(a1), 202); // much too late
+      await waitFor(async () => receiver.saved.length === 2, { what: 'a1 delivered' });
+    } finally {
+      await stopRelays(relays);
+      await receiver.close();
+    }
+    assert.deepEqual(receiver.saved.map((e) => e.event_id), [a2.event_id, a1.event_id]);
   });
 });
 

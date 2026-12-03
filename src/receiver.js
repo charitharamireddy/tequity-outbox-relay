@@ -6,7 +6,7 @@
 //   ---------   -------------   ------------------   --------------------------------
 //   delivered   ok              yes (2xx)            mark delivered
 //   retry       http_status     no  (5xx, 4xx, 3xx)  retry this user after backoff
-//   retry       rate_limited    no  (429)            retry after Retry-After; pause all slots
+//   retry       rate_limited    no  (429)            this user waits Retry-After, others continue
 //   retry       unreachable     no  (no connection)  retry after backoff; pause all slots briefly
 //   unknown     timeout         MAYBE                retry (at-least-once), count as uncertain
 //   unknown     connection_lost MAYBE                retry (at-least-once), count as uncertain

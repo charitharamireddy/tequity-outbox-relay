@@ -43,7 +43,9 @@ export async function runMigrations(connectionString = config.databaseUrl) {
 
     const { rows } = await client.query('SELECT filename FROM schema_migrations');
     const applied = new Set(rows.map((row) => row.filename));
-    const files = (await readdir(MIGRATIONS_DIR)).filter((f) => f.endsWith('.sql')).sort();
+    // Only numbered migrations (001_name.sql): ignores editor/OS leftovers such as
+    // macOS "._001_init.sql" metadata files.
+    const files = (await readdir(MIGRATIONS_DIR)).filter((f) => /^\d+_[\w-]+\.sql$/.test(f)).sort();
 
     for (const file of files) {
       if (applied.has(file)) continue;

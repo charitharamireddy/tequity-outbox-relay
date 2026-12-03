@@ -40,8 +40,11 @@ export async function insertEvent(pool, { eventId, userId, createdAt, rawBody })
 // releases the lock; the event is still pending and another worker picks it up.
 // ---------------------------------------------------------------------------
 
-// Locks the next user to serve: ready (not backing off), has pending events,
-// not locked by another worker, and served longest ago (round-robin fairness).
+// Locks the next user to serve: ready (not backing off), its oldest pending
+// event has been stored for at least the reordering window ($1 ms), not locked
+// by another worker, and served longest ago (round-robin fairness).
+//   oldest pending:    first entry of the user in events_pending_idx; NULL when
+//                      the user has nothing pending, which excludes the user
 //   FOR NO KEY UPDATE: weakest lock that still excludes other workers; it does
 //                      not block intake's "insert user if missing".
 //   OF q:              lock only the user_queues row, never event rows.
@@ -50,16 +53,18 @@ const CLAIM_NEXT_USER_SQL = `
   SELECT q.user_id
   FROM user_queues q
   WHERE q.next_attempt_at <= now()
-    AND EXISTS (
-      SELECT 1 FROM events e
+    AND (
+      SELECT e.received_at FROM events e
       WHERE e.user_id = q.user_id AND e.delivered_at IS NULL
-    )
+      ORDER BY e.created_at, e.event_id
+      LIMIT 1
+    ) <= now() - $1 * interval '1 millisecond'
   ORDER BY q.last_served_at
   LIMIT 1
   FOR NO KEY UPDATE OF q SKIP LOCKED`;
 
-export async function claimNextUser(client) {
-  const { rows } = await client.query(CLAIM_NEXT_USER_SQL);
+export async function claimNextUser(client, reorderWindowMs = 0) {
+  const { rows } = await client.query(CLAIM_NEXT_USER_SQL, [reorderWindowMs]);
   return rows[0]?.user_id ?? null;
 }
 
@@ -68,15 +73,19 @@ export async function claimNextUser(client) {
 // including a delivery another worker committed just before we got the lock.
 // payload::text: the pg driver would otherwise parse json into an object; we
 // need the exact original text.
+// ready = stored for at least the reordering window. It can be false here even
+// though the claim saw a ready event: an EARLIER event of this user may have
+// arrived in between. Then the caller waits, which is exactly the point.
 const OLDEST_PENDING_SQL = `
-  SELECT event_id, payload::text AS payload, attempts, send_count
+  SELECT event_id, payload::text AS payload, attempts, send_count,
+         received_at <= now() - $2 * interval '1 millisecond' AS ready
   FROM events
   WHERE user_id = $1 AND delivered_at IS NULL
   ORDER BY created_at, event_id
   LIMIT 1`;
 
-export async function oldestPendingEvent(client, userId) {
-  const { rows } = await client.query(OLDEST_PENDING_SQL, [userId]);
+export async function oldestPendingEvent(client, userId, reorderWindowMs = 0) {
+  const { rows } = await client.query(OLDEST_PENDING_SQL, [userId, reorderWindowMs]);
   return rows[0] ?? null;
 }
 

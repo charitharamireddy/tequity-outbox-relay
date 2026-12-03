@@ -138,6 +138,7 @@ describe('several worker processes (like several worker containers)', () => {
           RETRY_BASE_MS: '20',
           RETRY_MAX_MS: '100',
           IDLE_POLL_MS: '20',
+          REORDER_WINDOW_MS: '0',
         },
         stdio: ['ignore', 'pipe', 'inherit'],
       });

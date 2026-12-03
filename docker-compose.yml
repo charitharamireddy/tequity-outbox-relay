@@ -28,6 +28,9 @@ x-app: &app
     # session as idle_in_transaction_session_timeout). A frozen or hung worker loses
     # its lock after this. Must exceed RECEIVER_TIMEOUT_MS (checked at startup).
     STUCK_WORKER_TIMEOUT_MS: "90000"
+    # An event is sent only after it has been stored this long, so an earlier event of
+    # the same user that reaches us slightly later still goes first (per-user order).
+    REORDER_WINDOW_MS: "2000"
 
 services:
   postgres:

@@ -26,6 +26,7 @@ const relay = createRelay({
   retryBaseMs: config.retryBaseMs,
   retryMaxMs: config.retryMaxMs,
   idlePollMs: config.idlePollMs,
+  reorderWindowMs: config.reorderWindowMs,
   log,
 });
 
@@ -35,6 +36,7 @@ log('started', {
   concurrency: config.workerConcurrency,
   receiverTimeoutMs: config.receiverTimeoutMs,
   stuckWorkerTimeoutMs: config.stuckWorkerTimeoutMs,
+  reorderWindowMs: config.reorderWindowMs,
 });
 
 // Graceful shutdown (SIGTERM from `docker compose stop`, or Ctrl+C):
