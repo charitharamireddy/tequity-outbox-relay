@@ -1,0 +1,92 @@
+# Start everything with:  docker compose up
+#
+# Startup order:
+#   postgres (healthy) -> migrate (runs once, exits 0) -> api + worker
+#
+# Networking (Linux):
+#   api and worker use the HOST network, so inside them "localhost" is the host machine:
+#     - api listens directly on host port 8080
+#     - worker reaches the receiver at localhost:9000 on the host, however it is bound
+#   postgres stays on Docker's own network and is published only on 127.0.0.1:55432
+#   (an uncommon port, so it does not clash with a Postgres already running on 5432).
+
+name: outbox-relay
+
+# Settings shared by every container built from our image.
+x-app: &app
+  build: .
+  network_mode: host
+  init: true # forwards SIGTERM to node and reaps zombie processes
+  environment:
+    DATABASE_URL: postgres://outbox:outbox@127.0.0.1:55432/outbox
+    RECEIVER_URL: http://localhost:9000/events
+    API_PORT: "8080"
+    WORKER_CONCURRENCY: "50"
+    # Must stay below Postgres' idle_in_transaction_session_timeout (90s) so a worker
+    # never loses its user lock while still waiting on the receiver.
+    RECEIVER_TIMEOUT_MS: "60000"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: outbox
+      POSTGRES_PASSWORD: outbox
+      POSTGRES_DB: outbox
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      # Safety net: end a session stuck inside an open transaction (frees its locks).
+      - -c
+      - idle_in_transaction_session_timeout=90s
+      # Notice dead client connections in seconds instead of hours.
+      - -c
+      - tcp_keepalives_idle=10
+      - -c
+      - tcp_keepalives_interval=5
+      - -c
+      - tcp_keepalives_count=3
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Check over TCP (-h 127.0.0.1): during first-time setup the image runs a temporary
+      # server on a Unix socket only, so this passes only when the real server is up.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U outbox -d outbox"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  migrate:
+    <<: *app
+    command: ["node", "src/migrate.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *app
+    command: ["node", "src/api.js"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  worker:
+    <<: *app
+    command: ["node", "src/worker.js"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    # Longer than RECEIVER_TIMEOUT_MS, so in-flight deliveries can finish on shutdown
+    # instead of being killed mid-request (which could cause a duplicate).
+    stop_grace_period: 90s
+
+volumes:
+  pgdata:

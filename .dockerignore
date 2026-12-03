@@ -1,0 +1,12 @@
+# Only src/, migrations/ and package files are needed inside the image.
+node_modules
+.git
+.gitignore
+.dockerignore
+.DS_Store
+documents
+tools
+test
+README.md
+docker-compose.yml
+Dockerfile

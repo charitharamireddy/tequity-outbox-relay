@@ -1,0 +1,19 @@
+{
+  "name": "outbox-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Receives events, stores them in Postgres, and relays them in per-user order to a downstream endpoint.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "migrate": "node src/migrate.js",
+    "api": "node src/api.js",
+    "worker": "node src/worker.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  }
+}

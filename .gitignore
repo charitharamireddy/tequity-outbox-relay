@@ -1,0 +1,6 @@
+node_modules/
+.DS_Store
+*.log
+
+# The assignment PDF stays local; it is not part of the repository.
+documents/
