@@ -1,7 +1,5 @@
 # Outbox relay
 
-Takes events on `POST localhost:8080/events`, stores them in Postgres, and relays them to `POST localhost:9000/events`, in `created_at` order per user, while that endpoint fails, rate-limits, slows down or goes away. Node.js 22, Postgres 17, `docker compose up`.
-
 ## Assumptions
 
 Where the assignment is silent, this is what the service assumes.
@@ -20,7 +18,7 @@ Where the assignment is silent, this is what the service assumes.
 
 8. Any `2xx` means saved. `500`, `429`, "could not connect", and any other status (other 4xx/5xx; 3xx, which is not followed) mean **not saved**, and are retried. An accepted event is never dropped, so an event the endpoint keeps rejecting holds back that user's later events.
 9. A slow answer is awaited for up to 60 s (`RECEIVER_TIMEOUT_MS`), because "slow" means "still coming".
-10. A timeout, or a connection lost after the request was sent, is an **unknown** outcome: the endpoint may have saved the event. It is resent (at-least-once) and recorded (see [Delivery guarantee](#delivery-guarantee)).
+10. A timeout, or a connection lost after the request was sent, is an **unknown** outcome: the endpoint may have saved the event. It is resent (at-least-once) and recorded (see [Delivery guarantee](#delivery-guarantee-at-least-once-not-exactly-once)).
 11. A `429` makes that user wait `Retry-After` seconds (a missing or invalid value means 1 s). Other users continue. If the limit is endpoint-wide, each user gets its own `429` and backs off, so traffic drops to about one request per user per `Retry-After`.
 12. "Could not connect" pauses all delivery slots of a worker process for up to 1 s.
 13. The endpoint runs on the host at `localhost:9000` (it may listen on `127.0.0.1` only). Host ports `8080` and `127.0.0.1:55432` (Postgres) are free.
@@ -30,6 +28,10 @@ Where the assignment is silent, this is what the service assumes.
 14. "Up to 100 events/s" with "a few users sending far more": one user's events go out one at a time to keep order, so one user can be delivered at most at about `1 / endpoint response time` (about 25/s with a 20 ms endpoint). A user sending faster than the endpoint answers falls behind; other users don't.
 15. Distinct users number in the thousands, not millions (one `user_queues` row each, never deleted).
 16. All durable state is in Postgres. A worker process also keeps two short-lived hints in memory: "endpoint unreachable, pause briefly", and "this event got a 2xx, still recording it". Losing them on restart is safe.
+
+## What this is
+
+A service that takes events on `POST localhost:8080/events`, stores them in Postgres, and relays them to `POST localhost:9000/events`, in `created_at` order per user, while that endpoint fails, rate-limits, slows down or goes away. Node.js 22, Postgres 17, started with `docker compose up`.
 
 ## Quick start
 
@@ -123,6 +125,22 @@ So a user's events go out one at a time, oldest first; different users go out in
 
 **Sizing.** Slots needed ≈ events/s × endpoint response time (100/s × 0.2 s = 20), plus headroom to drain a backlog after an outage. The default of 50 handles 100/s at up to 500 ms per answer. Scale with `WORKER_CONCURRENCY`, or with more workers: `docker compose up --scale worker=3`. Each slot holds one Postgres connection while delivering (Postgres `max_connections` is 200).
 
+## Per-user ordering
+
+The assignment requires each user's events to arrive in `created_at` order. Four mechanisms work together:
+
+1. **One send at a time per user.** A worker sends an event only while holding that user's row lock, and the next event is sent only after the previous one is confirmed (`2xx`) and committed. This holds across all slots and all worker processes.
+2. **Oldest first.** The event sent is always the user's oldest pending one, by `(created_at, event_id)`, read after the lock is taken. The order in which events were *stored* does not matter.
+3. **Head-of-line blocking on failure.** If the oldest event fails (500, 429, endpoint down), the whole user waits for its retry; no later event of that user overtakes it. Other users are not affected.
+4. **Reordering window.** An event is sent only after it has been stored for `REORDER_WINDOW_MS` (2 s). If a user's events reach the API slightly out of order (sent in parallel), an earlier event that arrives within the window is still sent first. When a backlog exists, events are already older than the window, so it adds no delay there.
+
+What ordering cannot cover:
+
+- **An event arriving later than the window**, after a newer event of the same user was already delivered (assumption 7).
+- **A late copy from an unknown outcome.** If a timed-out send is saved late by the endpoint, that copy can land after the user's next event (see [Delivery guarantee](#delivery-guarantee-at-least-once-not-exactly-once)). The relay itself never *sends* a newer event before the older one is confirmed.
+
+Tests: [test/relay.test.js](test/relay.test.js) (order with many slots and 3 processes, head-of-line blocking) and [test/scenarios.test.js](test/scenarios.test.js), which sends busy users' events in parallel and shuffled, and shows that order breaks without the window and holds with it.
+
 ## Retry strategy
 
 | Endpoint answer | Saved? | What happens |
@@ -136,7 +154,7 @@ So a user's events go out one at a time, oldest first; different users go out in
 
 The cap is short so delivery resumes within seconds of the endpoint recovering, well inside the 5 minutes allowed. A retried event always blocks its user's later events.
 
-## Delivery guarantee
+## Delivery guarantee: at-least-once, not exactly-once
 
 **At-least-once, not exactly-once.** The endpoint is not idempotent, and no sender can make an unknown outcome safe: after a timeout the endpoint may or may not have saved the event, and both "resend" and "don't resend" can be wrong. This service resends, so an accepted event is never lost.
 
@@ -216,7 +234,7 @@ Result of this run on a clean Linux Docker engine (Docker 27.5, from `git clone`
 
 ## Known limitations
 
-- **Exactly-once is not guaranteed** (see [Delivery guarantee](#delivery-guarantee)). Duplicates require an unknown outcome and are always recorded.
+- **Exactly-once is not guaranteed** (see [Delivery guarantee](#delivery-guarantee-at-least-once-not-exactly-once)). Duplicates require an unknown outcome and are always recorded.
 - **Per-user throughput is capped** at about `1 / endpoint response time` (assumption 14).
 - **Late arrivals beyond the reordering window** cannot be reordered (assumption 7). The window adds about 2 s to every delivery.
 - **A worker cut off from Postgres but not from the endpoint** (network split) keeps sending until its receiver timeout while Postgres may already have released its lock (TCP keepalive, about 25 s). Another worker can then resend: a possible duplicate, recorded like any lost send.
